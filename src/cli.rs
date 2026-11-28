@@ -476,19 +476,69 @@ fn print_metrics(metrics: &poly_ipc::Metrics) {
     for (name, output) in &metrics.outputs {
         println!("  {name}");
         println!(
-            "    submitted {}  no-damage {}  skipped {}  late {}",
+            "    submitted {}  no-damage {}  skipped {}  late(submission estimate) {}",
             output.frames_submitted,
             output.frames_no_damage,
             output.frames_skipped,
             output.frames_late
         );
         println!(
-            "    render: last {:.2} ms  mean {:.2} ms  p95 {:.2} ms  (since last frame {:.2} ms)",
+            "    render: last {:.2} ms  mean {:.2} ms  p95 {:.2} ms  p99 {:.2} ms  (since last frame {:.2} ms)",
             ms(output.last_render_us),
             ms(output.mean_render_us),
             ms(output.p95_render_us),
+            ms(output.p99_render_us),
             ms(output.since_last_frame_us),
         );
+        print_timing("    scene", &output.scene);
+        print_timing("    draw (CPU)", &output.draw);
+        print_timing("    submit", &output.submit);
+        print_timing("    GPU explicit wait", &output.sync_wait);
+        let presentation = &output.presentation;
+        println!(
+            "    boundaries: DRM {}  fallback {}  estimated {}  nested {}  headless {}  VRR {}",
+            presentation.drm_presented,
+            presentation.drm_fallback,
+            presentation.estimated_vblanks,
+            presentation.nested_host_frames,
+            presentation.headless_frames,
+            presentation.vrr,
+        );
+        println!(
+            "    animation: late {}  missed refreshes {}  idle intervals {}  discontinuities {}",
+            presentation.animation_frames_late,
+            presentation.animation_missed_refreshes,
+            presentation.idle_intervals,
+            presentation.discontinuities,
+        );
+        print_timing(
+            "    presentation interval (fixed)",
+            &presentation.fixed_intervals,
+        );
+        print_timing(
+            "    presentation interval (VRR)",
+            &presentation.vrr_intervals,
+        );
+        print_timing(
+            "    presentation interval (animation)",
+            &presentation.animation_intervals,
+        );
+        print_timing(
+            "    absolute prediction error (fixed)",
+            &presentation.prediction_error,
+        );
+        print_timing(
+            "    absolute prediction error (VRR)",
+            &presentation.vrr_prediction_error,
+        );
+        if let Some(error) = presentation.last_prediction_error_ns {
+            println!(
+                "    last actual-target: {:+.3} ms  sequence {:?}  delta {:?}",
+                error as f64 / 1_000_000.0,
+                presentation.last_sequence,
+                presentation.last_sequence_delta
+            );
+        }
         if output.last_sync_wait_us > 0 || output.worst_sync_wait_us > 0 {
             println!(
                 "    gpu wait: last {:.2} ms  worst {:.2} ms",
@@ -498,7 +548,7 @@ fn print_metrics(metrics: &poly_ipc::Metrics) {
         }
     }
     let loop_time = &metrics.loop_time;
-    println!("Event loop");
+    println!("Event loop (post-dispatch callback; excludes dispatch and sleep)");
     println!("  iterations {}", loop_time.iterations);
     // Nanoseconds on the wire, milliseconds on screen. Three decimals, because a
     // healthy iteration is a few tens of microseconds and rounding that to two
@@ -515,6 +565,20 @@ fn print_metrics(metrics: &poly_ipc::Metrics) {
         ns_to_ms(loop_time.worst_total_ns),
         loop_time.worst_phase
     );
+    print_timing("  callback", &loop_time.total);
+    print_timing(
+        "  maintenance (includes capture and IPC)",
+        &loop_time.maintenance,
+    );
+    print_timing("  capture maintenance", &loop_time.capture);
+    print_timing("  IPC events", &loop_time.ipc);
+    print_timing("  IPC requests (during dispatch)", &metrics.ipc_requests);
+    print_timing("  update", &loop_time.update);
+    print_timing("  render", &loop_time.render);
+    print_timing("  flush", &loop_time.flush);
+    println!("Layout (overlaps containing callbacks)");
+    print_timing("  relayout", &metrics.layout.relayout);
+    print_timing("  tick (includes requested relayout)", &metrics.layout.tick);
     let capture = &metrics.capture;
     println!("Capture");
     println!(
@@ -526,6 +590,31 @@ fn print_metrics(metrics: &poly_ipc::Metrics) {
         capture.bytes_read_back as f64 / (1024.0 * 1024.0),
         ms(capture.last_time_us),
         ms(capture.mean_time_us),
+    );
+    print_timing("  scene", &capture.scene);
+    print_timing("  work", &capture.work);
+    print_timing("  deferred readback attempts", &capture.readback);
+    print_timing(
+        "  deferred queue-to-success latency",
+        &capture.deferred_latency,
+    );
+    println!(
+        "  deferred completed {}  failed {}",
+        capture.readback_completed, capture.readback_failed
+    );
+    return;
+}
+
+/// Print the same bounded-history summary for each independent timing probe.
+fn print_timing(label: &str, timing: &poly_ipc::TimingMetrics) {
+    println!(
+        "{label}: n {}  last {:.3} ms  mean {:.3} ms  p95 {:.3} ms  p99 {:.3} ms  max {:.3} ms",
+        timing.samples,
+        ns_to_ms(timing.last_ns),
+        ns_to_ms(timing.mean_ns),
+        ns_to_ms(timing.p95_ns),
+        ns_to_ms(timing.p99_ns),
+        ns_to_ms(timing.max_ns)
     );
     return;
 }

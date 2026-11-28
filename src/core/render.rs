@@ -1717,7 +1717,9 @@ pub fn capture_output(
     // The element list needs `&mut Core` and the renderer, so it is built
     // before the session is borrowed: `CaptureState` is a separate field of
     // `State` for exactly this reason (`handlers/image_copy_capture.rs`).
+    let scene_started = Instant::now();
     let (background, elements) = capture_elements(core, renderer, output, draw_cursor);
+    core.metrics.capture.scene.record(scene_started.elapsed());
 
     let started = Instant::now();
     let outcome = {
@@ -1732,36 +1734,20 @@ pub fn capture_output(
             // own handle.
             capture_into_dmabuf(renderer, &elements, background, &mut dmabuf.clone(), scale)
         } else {
-            let session = capture.session(key, renderer, size, scale.into())?;
-            session.capture_frame(renderer, &elements, background, buffer)
+            capture
+                .session(key, renderer, size, scale.into())
+                .and_then(|session| {
+                    return session.capture_frame(renderer, &elements, background, buffer);
+                })
         }
     };
     // Every frame is counted, including the ones that failed: a client whose
     // captures keep erroring is exactly what these numbers are for.
     let elapsed = started.elapsed();
-    let bytes = match &outcome {
-        Ok(CaptureOutcome::Full(size)) | Ok(CaptureOutcome::Dmabuf(size)) => {
-            u64::try_from(size.w.max(0)).unwrap_or(0)
-                * u64::try_from(size.h.max(0)).unwrap_or(0)
-                * 4
-        }
-        // A damage readback copies only what changed; the regions are known to
-        // the session, which reports the plan in its own trace line.
-        Ok(CaptureOutcome::Damage(regions)) => regions
-            .iter()
-            .map(|region| {
-                return u64::try_from(region.size.w.max(0)).unwrap_or(0)
-                    * u64::try_from(region.size.h.max(0)).unwrap_or(0)
-                    * 4;
-            })
-            .sum(),
-        Ok(CaptureOutcome::Unchanged) | Ok(CaptureOutcome::Deferred) | Err(_) => 0,
-    };
-    // A dmabuf frame copies nothing, so its bytes are not readback bytes.
-    let counted_bytes = match &outcome {
-        Ok(CaptureOutcome::Dmabuf(_)) => 0,
-        _ => bytes,
-    };
+    let counted_bytes = outcome
+        .as_ref()
+        .map(CaptureOutcome::readback_bytes)
+        .unwrap_or(0);
     core.metrics
         .capture
         .record(outcome.as_ref().ok(), elapsed, counted_bytes);

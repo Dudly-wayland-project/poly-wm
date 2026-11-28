@@ -314,6 +314,13 @@ fn read_requests(
 
 /// Answer one request line.
 fn handle_request(state: &mut State, connection: &Rc<RefCell<Connection>>, line: &str) {
+    let started = std::time::Instant::now();
+    handle_request_inner(state, connection, line);
+    state.core.metrics.ipc_requests.record(started.elapsed());
+    return;
+}
+
+fn handle_request_inner(state: &mut State, connection: &Rc<RefCell<Connection>>, line: &str) {
     // An event-stream connection does not answer to anything any more: its
     // remaining input would be interpreted as nonsense (`docs/ipc.md`).
     if connection.borrow().streaming {
@@ -368,7 +375,7 @@ fn process_request(state: &mut State, request: Request) -> Reply {
             state,
         ))),
         Request::XwaylandStatus => Ok(Response::XwaylandStatus(xwayland_status(state))),
-        Request::Metrics => Ok(Response::Metrics(metrics(state))),
+        Request::Metrics => Ok(Response::Metrics(Box::new(metrics(state)))),
         Request::Action(action) => {
             crate::core::actions::do_ipc_action(state, action);
             Ok(Response::Handled)
@@ -434,6 +441,13 @@ fn metrics(state: &State) -> poly_ipc::Metrics {
                 p95_render_us: micros(metrics.percentile(0.95)),
                 last_sync_wait_us: micros(metrics.last_sync_wait),
                 worst_sync_wait_us: micros(metrics.worst_sync_wait),
+                p99_render_us: micros(metrics.percentile(0.99)),
+                render: metrics.render.snapshot(),
+                scene: metrics.scene.snapshot(),
+                draw: metrics.draw.snapshot(),
+                submit: metrics.submit.snapshot(),
+                sync_wait: metrics.sync_wait.snapshot(),
+                presentation: metrics.presentation.snapshot(),
             },
         );
     }
@@ -444,6 +458,12 @@ fn metrics(state: &State) -> poly_ipc::Metrics {
         capture.total_time / u32::try_from(capture.frames).unwrap_or(1)
     };
     return poly_ipc::Metrics {
+        ipc_requests: state.core.metrics.ipc_requests.snapshot(),
+        uptime_ns: nanos(state.core.start_time.elapsed()),
+        layout: poly_ipc::LayoutMetrics {
+            relayout: state.core.metrics.layout_relayout.snapshot(),
+            tick: state.core.metrics.layout_tick.snapshot(),
+        },
         outputs,
         capture: poly_ipc::CaptureMetrics {
             frames: capture.frames,
@@ -454,6 +474,12 @@ fn metrics(state: &State) -> poly_ipc::Metrics {
             bytes_read_back: capture.bytes_read_back,
             last_time_us: micros(capture.last_time),
             mean_time_us: micros(mean_time),
+            work: capture.work.snapshot(),
+            scene: capture.scene.snapshot(),
+            readback: capture.readback.snapshot(),
+            deferred_latency: capture.deferred_latency.snapshot(),
+            readback_completed: capture.readback_completed,
+            readback_failed: capture.readback_failed,
         },
         loop_time: poly_ipc::LoopMetrics {
             iterations: state.core.metrics.loop_time.iterations,
@@ -463,6 +489,13 @@ fn metrics(state: &State) -> poly_ipc::Metrics {
             last_flush_ns: nanos(state.core.metrics.loop_time.last_flush),
             worst_total_ns: nanos(state.core.metrics.loop_time.worst_total),
             worst_phase: String::from(state.core.metrics.loop_time.worst_phase),
+            total: state.core.metrics.loop_time.total.snapshot(),
+            maintenance: state.core.metrics.loop_time.maintenance.snapshot(),
+            capture: state.core.metrics.loop_time.capture.snapshot(),
+            ipc: state.core.metrics.loop_time.ipc.snapshot(),
+            update: state.core.metrics.loop_time.update.snapshot(),
+            render: state.core.metrics.loop_time.render.snapshot(),
+            flush: state.core.metrics.loop_time.flush.snapshot(),
         },
     };
 }

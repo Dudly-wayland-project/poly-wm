@@ -36,10 +36,9 @@ pub enum Request {
     XwaylandStatus,
     /// Ask for frame and capture counters.
     ///
-    /// The numbers are running totals, not rates: read them twice and divide by
-    /// the time between reads to get "frames per second" or "percent of frames
-    /// late". Nothing is sampled on a timer, so asking costs the compositor a
-    /// map lookup and a few additions.
+    /// Counters are totals, not rates: compare two snapshots for rates. Timing
+    /// percentiles summarize bounded recent histories and cannot be subtracted.
+    /// Collection uses no timer; requesting a snapshot sorts the histories.
     Metrics,
     /// Run an action from the shared vocabulary (`poly-ipc::Action`).
     Action(Action),
@@ -119,14 +118,14 @@ pub enum Response {
     /// The XWayland integration, for [`Request::XwaylandStatus`].
     XwaylandStatus(XwaylandStatus),
     /// Frame and capture counters, for [`Request::Metrics`].
-    Metrics(Metrics),
+    Metrics(Box<Metrics>),
 }
 
 /// Frame and capture counters.
 ///
-/// Durations are microseconds: they are integers on the wire, and a whole
-/// millisecond would hide the difference between a frame that fits its slot and
-/// one that does not.
+/// Legacy output/capture durations ending in `_us` use microseconds. All `_ns`
+/// fields and shared timing summaries use nanoseconds. Collection is event-driven;
+/// no background sampling timer is involved.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
     /// Per-output frame counters, keyed by output name.
@@ -135,13 +134,110 @@ pub struct Metrics {
     pub capture: CaptureMetrics,
     /// Where the event loop spends its time.
     pub loop_time: LoopMetrics,
+    /// Time since compositor startup, in nanoseconds, for comparing snapshots.
+    #[serde(default)]
+    pub uptime_ns: u64,
+    /// Layout costs, including work done from event-source handlers.
+    #[serde(default)]
+    pub layout: LayoutMetrics,
+    /// IPC request parsing, action/snapshot handling, serialization and reply
+    /// enqueueing during dispatch. Includes the previous Metrics request,
+    /// excludes socket I/O and overlaps any layout/capture work it invokes.
+    #[serde(default)]
+    pub ipc_requests: TimingMetrics,
+}
+
+/// Bounded timing summary. Totals cover the process lifetime; percentiles and
+/// the mean cover the latest 128 samples. Empty histories report zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimingMetrics {
+    /// Number of calls recorded since startup.
+    pub samples: u64,
+    /// Sum of all recorded durations, in nanoseconds.
+    pub total_ns: u64,
+    /// Most recent duration, in nanoseconds.
+    pub last_ns: u64,
+    /// Maximum duration since startup, in nanoseconds.
+    pub max_ns: u64,
+    /// Mean of the recent history, in nanoseconds.
+    pub mean_ns: u64,
+    /// 95th percentile of the recent history, in nanoseconds.
+    pub p95_ns: u64,
+    /// 99th percentile of the recent history, in nanoseconds.
+    pub p99_ns: u64,
+}
+
+/// Layout work can happen both during dispatch and during loop maintenance.
+/// These timings overlap the containing callback and must not be added to it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutMetrics {
+    /// Complete relayout calls, including script evaluation and space updates.
+    pub relayout: TimingMetrics,
+    /// Layout ticks, including any relayout they request.
+    pub tick: TimingMetrics,
+}
+
+/// Actual DRM presentation measurements. Estimated and nested boundaries are
+/// counted separately and never enter the hardware timing distributions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresentationMetrics {
+    /// Completed DRM frames with a nonzero monotonic hardware timestamp.
+    pub drm_presented: u64,
+    /// Completed DRM frames without a usable hardware timestamp.
+    pub drm_fallback: u64,
+    /// Estimated VBlank timer callbacks (including callbacks with queued work).
+    pub estimated_vblanks: u64,
+    /// Nested host redraw boundaries; these are not presentation feedback.
+    pub nested_host_frames: u64,
+    /// Synthetic headless frame boundaries.
+    pub headless_frames: u64,
+    /// Most recent actual DRM timestamp on CLOCK_MONOTONIC, in nanoseconds.
+    pub last_timestamp_ns: Option<u64>,
+    /// Most recent DRM sequence, including zero at wraparound.
+    pub last_sequence: Option<u32>,
+    /// Sequence delta for the most recent comparable pair, with wraparound.
+    pub last_sequence_delta: Option<u32>,
+    /// Animation sample target for the latest completed DRM frame, in
+    /// CLOCK_MONOTONIC nanoseconds; this is not an atomic KMS deadline.
+    pub last_target_ns: Option<u64>,
+    /// Actual minus target, in signed nanoseconds. Negative means early.
+    pub last_prediction_error_ns: Option<i64>,
+    /// Nominal mode interval for the latest completed frame, without scheduler
+    /// clamping, in nanoseconds; absent when the refresh rate is unknown.
+    pub refresh_interval_ns: Option<u64>,
+    /// Whether the latest completed frame was submitted under VRR.
+    pub vrr: bool,
+    /// Gaps over 500 ms outside one continuous animation epoch; excluded from
+    /// interval histories. Long stalls within an animation remain measurable.
+    pub idle_intervals: u64,
+    /// Timestamp/sequence discontinuities; excluded from interval histories.
+    pub discontinuities: u64,
+    /// Fixed-refresh continuous-animation intervals exceeding 1.5 nominal slots.
+    pub animation_frames_late: u64,
+    /// Sum of sequence delta minus one for those late animation intervals.
+    pub animation_missed_refreshes: u64,
+    /// Non-idle, fixed-refresh intervals between actual presentations.
+    pub fixed_intervals: TimingMetrics,
+    /// Non-idle VRR intervals. No fixed-refresh miss classification is applied.
+    pub vrr_intervals: TimingMetrics,
+    /// Fixed-refresh intervals whose submissions share one animation epoch.
+    /// Layout/Toast animation state is compositor-wide, not output-specific;
+    /// client video, animated cursors and time shaders are not classified here.
+    pub animation_intervals: TimingMetrics,
+    /// Absolute actual-minus-target error for fixed-refresh DRM frames.
+    pub prediction_error: TimingMetrics,
+    /// Absolute actual-minus-target error under VRR (target is generally now).
+    pub vrr_prediction_error: TimingMetrics,
 }
 
 /// Event loop phase timing, for [`Metrics::loop_time`].
 ///
 /// A frame that is slow to *reach* the renderer is invisible to any measurement
-/// taken at the renderer, so these four phases exist to say where an iteration
-/// went.
+/// taken at the renderer. These phases cover the complete post-dispatch
+/// callback, not calloop event-source handlers or time asleep in dispatch.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LoopMetrics {
     /// Iterations of the event loop callback.
@@ -160,9 +256,31 @@ pub struct LoopMetrics {
     pub last_flush_ns: u64,
     /// Slowest iteration since startup, in nanoseconds.
     pub worst_total_ns: u64,
-    /// The phase that dominated that worst iteration: `"update"`, `"render"` or
-    /// `"flush"`.
+    /// The phase dominating that worst callback: `"maintenance"`, `"update"`,
+    /// `"render"` or `"flush"`.
     pub worst_phase: String,
+    /// Complete post-dispatch callback; excludes calloop dispatch and sleep.
+    #[serde(default)]
+    pub total: TimingMetrics,
+    /// Output configuration, capture-session maintenance, focus, IPC and idle
+    /// inhibition work before client refresh. Includes `capture` and `ipc`.
+    #[serde(default)]
+    pub maintenance: TimingMetrics,
+    /// Capture-session refresh and deferred readback within maintenance.
+    #[serde(default)]
+    pub capture: TimingMetrics,
+    /// Event-stream snapshot, diff and notification within maintenance.
+    #[serde(default)]
+    pub ipc: TimingMetrics,
+    /// Space refresh, layout tick and popup cleanup.
+    #[serde(default)]
+    pub update: TimingMetrics,
+    /// Backend render calls for queued outputs.
+    #[serde(default)]
+    pub render: TimingMetrics,
+    /// Wayland client flush.
+    #[serde(default)]
+    pub flush: TimingMetrics,
 }
 
 /// Frame counters of one output.
@@ -174,22 +292,20 @@ pub struct OutputMetrics {
     pub frames_no_damage: u64,
     /// Renders that produced no frame (paused session, lost device).
     pub frames_skipped: u64,
-    /// Frames that missed their slot, i.e. arrived more than one and a half
-    /// refresh intervals after the previous one.
-    ///
-    /// This is what a user perceives as stutter, and it stays visible long after
-    /// the average frame rate has recovered.
+    /// Legacy submission-gap estimate: gaps over 1.5 scheduler intervals and
+    /// at most 500 ms. Not an actual presentation or missed-refresh count.
     pub frames_late: u64,
     /// Time since the last submitted frame, in microseconds.
     pub since_last_frame_us: u64,
     /// Duration of the most recent render call, in microseconds.
     pub last_render_us: u64,
-    /// Mean render duration over the recent history, in microseconds.
+    /// Mean of the latest 128 submitted render durations, in microseconds.
     pub mean_render_us: u64,
     /// 95th percentile render duration over the recent history, in
     /// microseconds. A hitch shows up here while the mean still looks healthy.
     pub p95_render_us: u64,
-    /// Most recent wait for the GPU to finish the frame, in microseconds.
+    /// Explicit GPU wait in the latest render attempt, in microseconds; zero
+    /// when that attempt did not wait.
     ///
     /// Nonzero only on hardware that cannot export a DRM fence: there the
     /// compositor must wait for completion before queueing, and this is where a
@@ -197,6 +313,27 @@ pub struct OutputMetrics {
     pub last_sync_wait_us: u64,
     /// Slowest such wait since startup, in microseconds.
     pub worst_sync_wait_us: u64,
+    /// 99th percentile of submitted render durations, in microseconds.
+    #[serde(default)]
+    pub p99_render_us: u64,
+    /// All backend render attempts, including no-damage and skipped calls.
+    #[serde(default)]
+    pub render: TimingMetrics,
+    /// Display scene construction, including renderer cache/shader preparation.
+    #[serde(default)]
+    pub scene: TimingMetrics,
+    /// CPU wall time in the backend render/damage operation; not GPU execution.
+    #[serde(default)]
+    pub draw: TimingMetrics,
+    /// CPU wall time queueing/submitting, including failed attempts.
+    #[serde(default)]
+    pub submit: TimingMetrics,
+    /// Explicit blocking GPU waits only; zero-wait frames add no sample.
+    #[serde(default)]
+    pub sync_wait: TimingMetrics,
+    /// Hardware presentation and separately counted synthetic boundaries.
+    #[serde(default)]
+    pub presentation: PresentationMetrics,
 }
 
 /// Capture counters, across every session.
@@ -218,6 +355,25 @@ pub struct CaptureMetrics {
     pub last_time_us: u64,
     /// Mean capture duration, in microseconds.
     pub mean_time_us: u64,
+    /// Capture work after element construction, including failed calls.
+    #[serde(default)]
+    pub work: TimingMetrics,
+    /// Capture scene construction or lookup of the per-iteration element cache.
+    #[serde(default)]
+    pub scene: TimingMetrics,
+    /// Deferred readback attempts, including polls which are not ready yet.
+    #[serde(default)]
+    pub readback: TimingMetrics,
+    /// Time from deferring a capture until successful completion, including
+    /// event-loop scheduling and time between GPU readiness polls.
+    #[serde(default)]
+    pub deferred_latency: TimingMetrics,
+    /// Deferred frames successfully completed after the original capture call.
+    #[serde(default)]
+    pub readback_completed: u64,
+    /// Deferred readback attempts which failed.
+    #[serde(default)]
+    pub readback_failed: u64,
 }
 
 /// The state of the XWayland integration.
@@ -480,6 +636,7 @@ mod tests {
             Request::EventStream,
             Request::ReloadConfig,
             Request::XwaylandStatus,
+            Request::Metrics,
             Request::Action(Action::FocusWorkspaceDown),
             Request::Action(Action::Spawn {
                 command: vec!["foot".into()],
@@ -528,6 +685,72 @@ mod tests {
         let line = r#"{"enabled":false,"running":false,"on_demand":true,"satellite_path":"x"}"#;
         let status = serde_json::from_str::<XwaylandStatus>(line).unwrap();
         assert_eq!(status.display, None);
+    }
+
+    #[test]
+    fn metrics_additions_are_optional_for_older_compositors() {
+        let legacy = serde_json::json!({
+            "outputs": {"eDP-1": {
+                "frames_submitted": 5, "frames_no_damage": 1, "frames_skipped": 0,
+                "frames_late": 2, "since_last_frame_us": 100, "last_render_us": 5,
+                "mean_render_us": 4, "p95_render_us": 8, "last_sync_wait_us": 0,
+                "worst_sync_wait_us": 0
+            }},
+            "capture": {"frames": 0, "unchanged": 0, "deferred": 0,
+                "dmabuf_frames": 0, "failed": 0, "bytes_read_back": 0,
+                "last_time_us": 0, "mean_time_us": 0},
+            "loop_time": {"iterations": 4, "last_total_ns": 10, "last_update_ns": 2,
+                "last_render_ns": 7, "last_flush_ns": 1, "worst_total_ns": 10,
+                "worst_phase": "render"}
+        });
+        let metrics: Metrics = serde_json::from_value(legacy).unwrap();
+        assert_eq!(metrics.outputs["eDP-1"].frames_late, 2);
+        assert_eq!(
+            metrics.outputs["eDP-1"].presentation,
+            PresentationMetrics::default()
+        );
+        assert_eq!(metrics.outputs["eDP-1"].scene, TimingMetrics::default());
+        assert_eq!(metrics.loop_time.total, TimingMetrics::default());
+        assert_eq!(metrics.layout, LayoutMetrics::default());
+        assert_eq!(metrics.ipc_requests, TimingMetrics::default());
+        assert_eq!(metrics.uptime_ns, 0);
+        return;
+    }
+
+    #[test]
+    fn metrics_roundtrip_preserves_signed_errors_and_sequence_zero() {
+        let mut metrics = Metrics {
+            uptime_ns: 1_000,
+            ..Default::default()
+        };
+        metrics.outputs.insert(
+            "DP-1".into(),
+            OutputMetrics {
+                p99_render_us: 300,
+                scene: TimingMetrics {
+                    samples: 7,
+                    total_ns: 100,
+                    p99_ns: 30,
+                    ..Default::default()
+                },
+                presentation: PresentationMetrics {
+                    drm_presented: 7,
+                    last_sequence: Some(0),
+                    last_sequence_delta: Some(1),
+                    last_prediction_error_ns: Some(-3),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let reply: Reply = Ok(Response::Metrics(Box::new(metrics)));
+        let line = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<Reply>(&line).unwrap(), reply);
+        assert_eq!(
+            serde_json::from_str::<Request>(r#""Metrics""#).unwrap(),
+            Request::Metrics
+        );
+        return;
     }
 
     #[test]

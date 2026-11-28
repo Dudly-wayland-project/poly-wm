@@ -5,9 +5,9 @@
 //! adds per frame) and are exposed over IPC so a change can be measured on a
 //! running compositor instead of argued about.
 //!
-//! Nothing is sampled over time: these are running totals plus the most recent
-//! frame, so a reader computes rates itself from two reads. That keeps the
-//! compositor free of timers whose phase would compete with the frame loop.
+//! Totals and bounded histories advance only when work actually happens, never
+//! from a sampling timer. Rates come from the difference between two snapshots;
+//! percentiles are calculated on request, not on the hot recording path.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -15,6 +15,12 @@ use std::time::{Duration, Instant};
 use smithay::output::Output;
 
 use crate::backend::RenderResult;
+
+pub mod presentation;
+mod timing;
+
+use presentation::PresentationStats;
+pub use timing::TimingStats;
 
 /// How many frame intervals of history the frame-time percentiles keep.
 ///
@@ -25,11 +31,9 @@ const FRAME_HISTORY: usize = 128;
 
 /// A gap longer than this is an idle period, not a dropped frame.
 ///
-/// The compositor renders on demand, so a desktop that nobody touches produces
-/// no frames at all; the first frame after that has a gap measured in seconds.
-/// Counting it as late would make every interaction look like a hitch. Half a
-/// second is long enough to still catch a genuine stall (thirty frames at 60 Hz)
-/// and short enough that a real pause is never mistaken for one.
+/// Used by the legacy submission estimate and by presentation intervals outside
+/// a continuous animation. New animation metrics retain stalls longer than this
+/// when both submissions belong to the same animation epoch.
 const IDLE_GAP: Duration = Duration::from_millis(500);
 
 /// Per-output frame statistics.
@@ -41,11 +45,7 @@ pub struct OutputMetrics {
     pub frames_no_damage: u64,
     /// Renders that did not produce a frame (a paused session, a lost device).
     pub frames_skipped: u64,
-    /// Frames that arrived later than one and a half refresh intervals after
-    /// the previous one.
-    ///
-    /// This is the number a user perceives as stutter: a frame that misses its
-    /// slot is a visible hitch even when the average rate is fine.
+    /// Legacy submission-gap estimate; not actual presentation lateness.
     pub frames_late: u64,
     /// When the last frame was submitted, for a live "how long ago" reading.
     ///
@@ -68,6 +68,18 @@ pub struct OutputMetrics {
     pub last_sync_wait: Duration,
     /// Slowest frame completion wait seen since startup.
     pub worst_sync_wait: Duration,
+    /// All backend render attempts, including skipped and no-damage calls.
+    pub render: TimingStats,
+    /// Display element construction.
+    pub scene: TimingStats,
+    /// CPU time issuing rendering/damage operations, not GPU execution time.
+    pub draw: TimingStats,
+    /// Queue/submit attempts, including failures.
+    pub submit: TimingStats,
+    /// Explicit blocking GPU waits.
+    pub sync_wait: TimingStats,
+    /// Actual hardware timestamps and separate synthetic boundary counters.
+    pub presentation: PresentationStats,
     /// Most recent frame durations, for percentiles.
     recent: [Duration; FRAME_HISTORY],
     /// Write index into [`Self::recent`].
@@ -86,8 +98,12 @@ impl Default for OutputMetrics {
             total_render: Duration::ZERO,
             last_sync_wait: Duration::ZERO,
             worst_sync_wait: Duration::ZERO,
-            // `[Duration; N]` has no `Default` (Duration is not `Copy`), so the
-            // ring is filled by hand.
+            render: TimingStats::default(),
+            scene: TimingStats::default(),
+            draw: TimingStats::default(),
+            submit: TimingStats::default(),
+            sync_wait: TimingStats::default(),
+            presentation: PresentationStats::default(),
             recent: [Duration::ZERO; FRAME_HISTORY],
             recent_len: 0,
         };
@@ -105,10 +121,11 @@ impl OutputMetrics {
     ) {
         self.last_render = render_time;
         self.total_render += render_time;
+        self.render.record(render_time);
         match result {
             RenderResult::Submitted => {
-                // A frame that took longer than a slot and a half since the last
-                // one missed its VBlank, which is what stutter looks like.
+                // Preserve the legacy submission-gap estimate. Submission time
+                // alone cannot establish whether a VBlank was actually missed.
                 //
                 // An idle period is not stutter. This compositor only renders
                 // when something changed, so coming back from two seconds of
@@ -137,6 +154,7 @@ impl OutputMetrics {
     /// Record how long one frame waited for the GPU to finish.
     pub fn record_sync_wait(&mut self, waited: Duration) {
         self.last_sync_wait = waited;
+        self.sync_wait.record(waited);
         if waited > self.worst_sync_wait {
             self.worst_sync_wait = waited;
         }
@@ -170,11 +188,9 @@ impl OutputMetrics {
         if frames == 0 {
             return Duration::ZERO;
         }
-        let mut sorted: Vec<Duration> = self.recent[..frames].to_vec();
-        sorted.sort_unstable();
-        let index =
-            ((f64::from(u32::try_from(frames).unwrap_or(1) - 1)) * fraction).round() as usize;
-        return sorted[index.min(frames - 1)];
+        let mut sorted = self.recent;
+        sorted[..frames].sort_unstable();
+        return timing::percentile(&sorted[..frames], fraction);
     }
 }
 
@@ -199,6 +215,18 @@ pub struct CaptureMetrics {
     pub total_time: Duration,
     /// Duration of the most recent capture.
     pub last_time: Duration,
+    /// Work after scene construction, including failed capture calls.
+    pub work: TimingStats,
+    /// Scene construction or capture-element cache lookup.
+    pub scene: TimingStats,
+    /// Deferred readback attempts, including readiness polls.
+    pub readback: TimingStats,
+    /// Queue-to-success latency for completed deferred frames.
+    pub deferred_latency: TimingStats,
+    /// Successfully landed deferred frames.
+    pub readback_completed: u64,
+    /// Failed deferred readback attempts.
+    pub readback_failed: u64,
 }
 
 impl CaptureMetrics {
@@ -215,6 +243,7 @@ impl CaptureMetrics {
         self.frames += 1;
         self.total_time += elapsed;
         self.last_time = elapsed;
+        self.work.record(elapsed);
         self.bytes_read_back += bytes;
         match outcome {
             None => self.failed += 1,
@@ -224,13 +253,34 @@ impl CaptureMetrics {
             Some(CaptureOutcome::Full(_) | CaptureOutcome::Damage(_)) => (),
         }
     }
+
+    /// Record a deferred readback poll separately from its original frame.
+    /// Successful completions account bytes once without counting another frame.
+    pub fn record_readback(
+        &mut self,
+        outcome: &anyhow::Result<Option<crate::core::capture::CaptureOutcome>>,
+        elapsed: Duration,
+        latency: Duration,
+    ) {
+        self.readback.record(elapsed);
+        match outcome {
+            Ok(Some(outcome)) => {
+                self.readback_completed += 1;
+                self.bytes_read_back += outcome.readback_bytes();
+                self.deferred_latency.record(latency);
+            }
+            Err(_) => self.readback_failed += 1,
+            Ok(None) => (),
+        }
+        return;
+    }
 }
 
 /// Where the event loop spends its time.
 ///
 /// Without this the only visible number is the render call, which says nothing
-/// about a frame that took 100 ms to even reach it. These are the four phases of
-/// one iteration; a hitch in any of them shows up here.
+/// about a frame that took 100 ms to even reach it. These probes cover the entire
+/// post-dispatch callback, excluding event-source handlers and calloop sleep.
 #[derive(Debug, Default, Clone)]
 pub struct LoopMetrics {
     /// Iterations of the event loop callback.
@@ -248,25 +298,77 @@ pub struct LoopMetrics {
     pub worst_total: Duration,
     /// Which phase dominated that worst iteration.
     pub worst_phase: &'static str,
+    /// Complete post-dispatch callback, excluding dispatch and sleep.
+    pub total: TimingStats,
+    /// Work before client refresh, including capture and IPC below.
+    pub maintenance: TimingStats,
+    /// Capture-session refresh and deferred readback in maintenance.
+    pub capture: TimingStats,
+    /// IPC event-stream construction and diff in maintenance.
+    pub ipc: TimingStats,
+    /// Client refresh and layout tick.
+    pub update: TimingStats,
+    /// Rendering queued outputs.
+    pub render: TimingStats,
+    /// Flushing Wayland clients.
+    pub flush: TimingStats,
+}
+
+/// Non-overlapping outer phases and nested maintenance probes for one callback.
+#[derive(Debug, Default)]
+pub struct LoopTimings {
+    /// Entire post-dispatch callback.
+    pub total: Duration,
+    /// Client-state refresh.
+    pub update: Duration,
+    /// Backend rendering.
+    pub render: Duration,
+    /// Wayland client flush.
+    pub flush: Duration,
+    /// Maintenance before refresh; contains `capture` and `ipc`.
+    pub maintenance: Duration,
+    /// Capture-session maintenance.
+    pub capture: Duration,
+    /// IPC event-stream maintenance.
+    pub ipc: Duration,
 }
 
 impl LoopMetrics {
     /// Record one iteration.
-    pub fn record(&mut self, total: Duration, update: Duration, render: Duration, flush: Duration) {
+    pub fn record(&mut self, times: LoopTimings) {
+        let LoopTimings {
+            total,
+            update,
+            render,
+            flush,
+            maintenance,
+            capture,
+            ipc,
+        } = times;
         self.iterations += 1;
         self.last_total = total;
         self.last_update = update;
         self.last_render = render;
         self.last_flush = flush;
+        self.total.record(total);
+        self.maintenance.record(maintenance);
+        self.capture.record(capture);
+        self.ipc.record(ipc);
+        self.update.record(update);
+        self.render.record(render);
+        self.flush.record(flush);
         if total > self.worst_total {
             self.worst_total = total;
-            self.worst_phase = if render >= update && render >= flush {
-                "render"
-            } else if update >= flush {
-                "update"
-            } else {
-                "flush"
-            };
+            self.worst_phase = [
+                ("maintenance", maintenance),
+                ("update", update),
+                ("render", render),
+                ("flush", flush),
+            ]
+            .into_iter()
+            .max_by_key(|(_, elapsed)| return *elapsed)
+            .map(|(phase, _)| return phase)
+            .unwrap_or("");
         }
         return;
     }
@@ -280,6 +382,15 @@ pub struct Metrics {
     pub capture: CaptureMetrics,
     /// Event loop phase timing.
     pub loop_time: LoopMetrics,
+    /// Full relayout calls, including calls from event handlers.
+    pub layout_relayout: TimingStats,
+    /// Per-iteration layout tick (may contain relayout).
+    pub layout_tick: TimingStats,
+    /// IPC request processing/serialization during event-source dispatch.
+    pub ipc_requests: TimingStats,
+    /// Incremented when layout/Toast animation starts, so idle gaps between
+    /// separate animations cannot be mistaken for continuous-animation misses.
+    pub animation_epoch: u64,
 }
 
 impl Metrics {
@@ -490,5 +601,80 @@ mod tests {
         assert_eq!(metrics.dmabuf_frames, 1);
         assert_eq!(metrics.failed, 1);
         assert_eq!(metrics.bytes_read_back, 1920 * 1080 * 4);
+    }
+
+    #[test]
+    fn deferred_capture_polls_do_not_duplicate_frames_or_bytes() {
+        use crate::core::capture::CaptureOutcome;
+        use smithay::utils::{Buffer, Size};
+        let mut metrics = CaptureMetrics::default();
+        let cost = Duration::from_micros(20);
+        metrics.record(Some(&CaptureOutcome::Deferred), cost, 0);
+        metrics.record_readback(&Ok(None), cost, Duration::from_millis(1));
+        assert_eq!(metrics.bytes_read_back, 0);
+        metrics.record_readback(
+            &Ok(Some(CaptureOutcome::Full(Size::<i32, Buffer>::from((
+                10, 20,
+            ))))),
+            cost,
+            Duration::from_millis(2),
+        );
+        metrics.record_readback(
+            &Err(anyhow::anyhow!("readback failed")),
+            cost,
+            Duration::from_millis(3),
+        );
+        assert_eq!(metrics.frames, 1);
+        assert_eq!(metrics.deferred, 1);
+        assert_eq!(metrics.bytes_read_back, 800);
+        assert_eq!(metrics.readback_completed, 1);
+        assert_eq!(metrics.readback_failed, 1);
+        assert_eq!(metrics.readback.snapshot().samples, 3);
+        assert_eq!(metrics.deferred_latency.snapshot().samples, 1);
+        assert_eq!(metrics.deferred_latency.snapshot().last_ns, 2_000_000);
+        return;
+    }
+
+    #[test]
+    fn capture_byte_accounting_distinguishes_shm_damage_and_dmabuf() {
+        use crate::core::capture::CaptureOutcome;
+        use smithay::utils::{Buffer, Rectangle, Size};
+        let size = Size::<i32, Buffer>::from((10, 20));
+        assert_eq!(CaptureOutcome::Full(size).readback_bytes(), 800);
+        assert_eq!(CaptureOutcome::Dmabuf(size).readback_bytes(), 0);
+        assert_eq!(CaptureOutcome::Unchanged.readback_bytes(), 0);
+        assert_eq!(CaptureOutcome::Deferred.readback_bytes(), 0);
+        let regions = vec![
+            Rectangle::new((0, 0).into(), (2, 3).into()),
+            Rectangle::new((5, 5).into(), (4, 5).into()),
+        ];
+        assert_eq!(CaptureOutcome::Damage(regions).readback_bytes(), 104);
+        return;
+    }
+
+    #[test]
+    fn loop_maintenance_is_visible_without_double_counting_nested_probes() {
+        let mut metrics = LoopMetrics::default();
+        metrics.record(LoopTimings {
+            total: Duration::from_millis(12),
+            maintenance: Duration::from_millis(9),
+            capture: Duration::from_millis(6),
+            ipc: Duration::from_millis(2),
+            update: Duration::from_millis(1),
+            render: Duration::from_millis(1),
+            flush: Duration::from_millis(1),
+        });
+        metrics.record(LoopTimings {
+            total: Duration::from_millis(2),
+            render: Duration::from_millis(1),
+            ..Default::default()
+        });
+        assert_eq!(metrics.iterations, 2);
+        assert_eq!(metrics.last_total, Duration::from_millis(2));
+        assert_eq!(metrics.worst_total, Duration::from_millis(12));
+        assert_eq!(metrics.worst_phase, "maintenance");
+        assert_eq!(metrics.total.snapshot().total_ns, 14_000_000);
+        assert_eq!(metrics.capture.snapshot().total_ns, 6_000_000);
+        return;
     }
 }

@@ -123,6 +123,8 @@ pub struct WaitingFrame {
     pub output: smithay::output::Output,
     /// The presentation timestamp the frame started at.
     pub timestamp: std::time::Duration,
+    /// CPU monotonic instant used to measure queue-to-completion latency.
+    pub queued_at: std::time::Instant,
 }
 
 impl CaptureState {
@@ -243,6 +245,24 @@ pub enum CaptureOutcome {
 }
 
 impl CaptureOutcome {
+    /// SHM readback bytes represented by this completed outcome. Capture uses
+    /// four-byte pixels; DMA-BUF, pending and unchanged outcomes copy no bytes.
+    pub fn readback_bytes(&self) -> u64 {
+        let bytes = |width: i32, height: i32| {
+            return u64::try_from(width.max(0)).unwrap_or(0)
+                * u64::try_from(height.max(0)).unwrap_or(0)
+                * 4;
+        };
+        return match self {
+            Self::Full(size) => bytes(size.w, size.h),
+            Self::Damage(regions) => regions
+                .iter()
+                .map(|region| return bytes(region.size.w, region.size.h))
+                .sum(),
+            Self::Dmabuf(_) | Self::Unchanged | Self::Deferred => 0,
+        };
+    }
+
     /// The damage to hand to `Frame::success`.
     ///
     /// The protocol measures damage against the *previous* `ready` event of the

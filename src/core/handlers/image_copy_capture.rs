@@ -131,6 +131,7 @@ impl ImageCopyCaptureHandler for State {
                         frame,
                         output: output.clone(),
                         timestamp: core.monotonic_now(),
+                        queued_at: std::time::Instant::now(),
                     },
                 );
             }
@@ -417,6 +418,8 @@ fn finish_deferred_frames(state: &mut State) {
         };
         let output = waiting.output.clone();
         let timestamp = waiting.timestamp;
+        let queued_at = waiting.queued_at;
+        let readback_started = std::time::Instant::now();
         let landed = {
             let State {
                 backend,
@@ -431,6 +434,11 @@ fn finish_deferred_frames(state: &mut State) {
                     return Err(anyhow::anyhow!("no renderer for output {}", output.name()));
                 })
         };
+        state.core.metrics.capture.record_readback(
+            &landed,
+            readback_started.elapsed(),
+            queued_at.elapsed(),
+        );
         match landed {
             // Still queued: try again next iteration.
             Ok(None) => continue,

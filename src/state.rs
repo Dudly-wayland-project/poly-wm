@@ -144,6 +144,9 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
 
     let ret = event_loop
         .run(None, &mut state, |state| {
+            // Start before *all* post-dispatch maintenance. calloop event-source
+            // callbacks and time blocked in dispatch remain outside this probe.
+            let started = std::time::Instant::now();
             // A hotplug happened while a backend held only `&mut Core`; this is
             // the first point where the whole `State` is available again, so
             // `outputs` is applied here, before the frame below is rendered.
@@ -154,7 +157,9 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
             // Capture sessions have to follow their output (stop when it goes
             // away, re-send constraints when it resizes), and both need the
             // whole `State` — the hotplug paths only had `&mut Core`.
+            let capture_started = std::time::Instant::now();
             crate::core::handlers::refresh_sessions(state);
+            let capture = capture_started.elapsed();
             // Periodic housekeeping, in niri's order: drop finished popup
             // grabs, abandon dead lock requests, re-evaluate keyboard focus,
             // then render and flush.
@@ -163,9 +168,17 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
             crate::core::focus::update_keyboard_focus(state);
             // The event stream is diffed after the focus bookkeeping, so that a
             // focus change is never one frame late.
+            let ipc_started = std::time::Instant::now();
             crate::core::ipc::refresh(state);
+            let ipc = ipc_started.elapsed();
             state.idle_inhibit_cleanup();
-            state.refresh_and_flush_clients()
+            let maintenance = started.elapsed();
+            let mut times = state.refresh_and_flush_clients();
+            times.total = started.elapsed();
+            times.maintenance = maintenance;
+            times.capture = capture;
+            times.ipc = ipc;
+            state.core.metrics.loop_time.record(times);
         })
         .context("error running the event loop");
 

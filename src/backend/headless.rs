@@ -79,6 +79,7 @@ impl Headless {
         core.output_state(output).redraw_state = RedrawState::Idle;
 
         // Headless frames are presented as soon as they are rendered.
+        core.metrics.output(output).presentation.headless_frame();
         core.frame_presented(output, Instant::now());
         let time = core.monotonic_now();
 

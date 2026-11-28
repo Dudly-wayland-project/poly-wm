@@ -845,8 +845,13 @@ impl Udev {
                         .map(|color| return color.to_floats());
                 })
                 .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let scene_started = Instant::now();
             let elements =
                 render::output_elements(core, &mut renderer, output, true, now, background);
+            core.metrics
+                .output(output)
+                .scene
+                .record(scene_started.elapsed());
 
             // Direct scan-out is offered only for frames that can actually use
             // it: a single fullscreen window with nothing composited over or
@@ -895,12 +900,18 @@ impl Udev {
             if output_device.vrr && cursor_plane_possible {
                 frame_flags.insert(FrameFlags::SKIP_CURSOR_ONLY_UPDATES);
             }
-            match output_device.drm_output.render_frame(
+            let draw_started = Instant::now();
+            let rendered = output_device.drm_output.render_frame(
                 &mut renderer,
                 &elements,
                 background,
                 frame_flags,
-            ) {
+            );
+            core.metrics
+                .output(output)
+                .draw
+                .record(draw_started.elapsed());
+            match rendered {
                 Ok(result) => {
                     if result.needs_sync() {
                         if let PrimaryPlaneElement::Swapchain(element) = &result.primary_element {
@@ -924,8 +935,33 @@ impl Udev {
                     } else {
                         let feedback =
                             render::take_presentation_feedbacks(core, output, &result.states);
-                        match output_device.drm_output.queue_frame(Some(feedback)) {
-                            Ok(()) => RenderOutcome::Submitted,
+                        let submit_started = Instant::now();
+                        let submitted = output_device.drm_output.queue_frame(Some(feedback));
+                        core.metrics
+                            .output(output)
+                            .submit
+                            .record(submit_started.elapsed());
+                        match submitted {
+                            Ok(()) => {
+                                let sample = crate::core::metrics::presentation::FrameSample {
+                                    target: core.monotonic_at_instant(now),
+                                    interval: output
+                                        .current_mode()
+                                        .filter(|mode| return mode.refresh > 0)
+                                        .map(|mode| {
+                                            return Duration::from_secs_f64(
+                                                1_000.0 / f64::from(mode.refresh),
+                                            );
+                                        }),
+                                    vrr: output_device.vrr,
+                                    animation: core
+                                        .layout
+                                        .animations_running()
+                                        .then_some(core.metrics.animation_epoch),
+                                };
+                                core.metrics.output(output).presentation.submitted(sample);
+                                RenderOutcome::Submitted
+                            }
                             Err(err) => {
                                 warn!("error queueing a frame on {}: {err:?}", output.name());
                                 RenderOutcome::Failed
@@ -994,7 +1030,25 @@ impl Udev {
         let output = output_device.output.clone();
         let frame_duration = frame_duration(&output);
 
-        match output_device.drm_output.frame_submitted() {
+        let completed = output_device.drm_output.frame_submitted();
+        if completed.as_ref().is_ok_and(|frame| return frame.is_some()) {
+            let hardware = metadata.and_then(|metadata| {
+                return match metadata.time {
+                    DrmEventTime::Monotonic(time) if !time.is_zero() => {
+                        Some((time, metadata.sequence))
+                    }
+                    _ => None,
+                };
+            });
+            core.metrics
+                .output(&output)
+                .presentation
+                .presented(hardware);
+        } else {
+            // A failed/unmatched page flip cannot join two reliable samples.
+            core.metrics.output(&output).presentation.reset();
+        }
+        match completed {
             Ok(Some(Some(mut feedback))) => {
                 let (time, sequence, flags) = match metadata.map(|metadata| return metadata.time) {
                     Some(DrmEventTime::Monotonic(time)) if !time.is_zero() => (
@@ -1114,6 +1168,7 @@ impl Udev {
 
     /// Timer callback at (roughly) the next VBlank.
     fn on_estimated_vblank_timer(&mut self, core: &mut Core, output: &Output) {
+        core.metrics.output(output).presentation.estimated_vblank();
         let previous = mem::replace(
             &mut core.output_state(output).redraw_state,
             RedrawState::Idle,
@@ -1148,6 +1203,9 @@ impl Udev {
                 debug!("session paused");
                 self.libinput.suspend();
                 for device in self.devices.values_mut() {
+                    for output in device.outputs.values() {
+                        core.metrics.output(&output.output).presentation.reset();
+                    }
                     device.manager.lock().pause();
                 }
             }

@@ -242,6 +242,9 @@ impl State {
             if queued {
                 // Trace level: a redraw can be queued for every input event.
                 trace!("redrawing output {}", output.name());
+                // This legacy last-value field describes this attempt, even if
+                // the backend needs no explicit wait (or exits early).
+                self.core.metrics.output(&output).last_sync_wait = Duration::ZERO;
                 let started = std::time::Instant::now();
                 let result = self.backend.render(&mut self.core, &output);
                 let elapsed = started.elapsed();
@@ -267,7 +270,7 @@ impl State {
     /// `refresh_and_flush_clients`. It lives on [`State`] (not on [`Core`])
     /// because a pending session lock is confirmed only after the locked frame
     /// has actually been rendered.
-    pub fn refresh_and_flush_clients(&mut self) {
+    pub fn refresh_and_flush_clients(&mut self) -> crate::core::metrics::LoopTimings {
         // Split the iteration so a hitch can be attributed to a phase instead of
         // being guessed at: the render call alone says nothing about a frame
         // that took 100 ms to even reach it.
@@ -299,10 +302,12 @@ impl State {
         }
         let flush = before_flush.elapsed();
 
-        self.core
-            .metrics
-            .loop_time
-            .record(started.elapsed(), update, render, flush);
+        return crate::core::metrics::LoopTimings {
+            update,
+            render,
+            flush,
+            ..Default::default()
+        };
     }
 
     /// Confirm a pending session lock once every output showed a locked frame.

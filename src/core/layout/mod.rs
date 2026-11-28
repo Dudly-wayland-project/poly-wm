@@ -1512,6 +1512,13 @@ impl LayoutManager {
 
     /// Recompute every output's geometry and apply it.
     pub fn relayout(state: &mut State) {
+        let started = Instant::now();
+        Self::relayout_inner(state);
+        state.core.metrics.layout_relayout.record(started.elapsed());
+        return;
+    }
+
+    fn relayout_inner(state: &mut State) {
         let now = Instant::now();
         let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
         if outputs.is_empty() {
@@ -2655,6 +2662,13 @@ impl LayoutManager {
 
     /// Called once per event-loop iteration.
     pub fn tick(state: &mut State) {
+        let started = Instant::now();
+        Self::tick_inner(state);
+        state.core.metrics.layout_tick.record(started.elapsed());
+        return;
+    }
+
+    fn tick_inner(state: &mut State) {
         let now = Instant::now();
         // Layout handlers call `ctx.relayout()` when they changed state that
         // only `arrange` can see. Consume the request here instead of arranging
@@ -2754,6 +2768,9 @@ impl LayoutManager {
         let animating_now = animating || switching || toasts_sliding;
         let was_animating =
             std::mem::replace(&mut state.core.layout.animations_running, animating_now);
+        if animating_now && !was_animating {
+            state.core.metrics.animation_epoch = state.core.metrics.animation_epoch.wrapping_add(1);
+        }
         if animating_now || was_animating || state.core.layout.dirty_space {
             sync_space(state);
         }

@@ -290,81 +290,171 @@ Moving workspaces changes indices.
 
 ### `Metrics`
 
-Frame and capture counters. Every value is a running total or a duration, in
-**microseconds** unless the field name ends in `_ns`; nothing is sampled on a
-timer, so the numbers are a snapshot of the compositor's own bookkeeping.
+Frame, presentation, layout, capture and callback costs. `poly msg metrics`
+prints a readable summary; `poly msg metrics --json` returns the Metrics object.
+The socket reply is still `{"Ok":{"Metrics":{...}}}`. Existing fields and
+request spellings are preserved; added fields default when reading older replies.
+
+Durations ending in `_us` are **microseconds**. All other timing summaries use
+**nanoseconds**, including timestamps on `CLOCK_MONOTONIC`. `uptime_ns` is time
+since compositor startup, useful for calculating rates between two snapshots.
+No sampling timer, new thread or GPU query is used. Recording a timing sample
+does not allocate; bounded histories are sorted only when Metrics is requested.
+
+#### Shared timing summaries
+
+`TimingMetrics` is used for each named timing probe below:
 
 ```json
 {
-  "outputs": {
-    "eDP-1": {
-      "frames_submitted": 18042,
-      "frames_no_damage": 311,
-      "frames_skipped": 0,
-      "frames_late": 27,
-      "since_last_frame_us": 16680,
-      "last_render_us": 2104,
-      "mean_render_us": 1893,
-      "p95_render_us": 4210,
-      "last_sync_wait_us": 0,
-      "worst_sync_wait_us": 0
-    }
-  },
-  "capture": {
-    "frames": 900,
-    "unchanged": 41,
-    "deferred": 6,
-    "dmabuf_frames": 850,
-    "failed": 0,
-    "bytes_read_back": 41943040,
-    "last_time_us": 1802,
-    "mean_time_us": 1655
-  },
-  "loop_time": {
-    "iterations": 18042,
-    "last_total_ns": 61234,
-    "last_update_ns": 4012,
-    "last_render_ns": 51200,
-    "last_flush_ns": 1203,
-    "worst_total_ns": 104300000,
-    "worst_phase": "render"
-  }
+  "samples": 200,
+  "total_ns": 400000000,
+  "last_ns": 1800000,
+  "max_ns": 12000000,
+  "mean_ns": 1950000,
+  "p95_ns": 4100000,
+  "p99_ns": 8100000
 }
 ```
 
+`samples`, `total_ns` and `max_ns` cover the lifetime of that probe. `last_ns`
+is its latest observation; `mean_ns`, `p95_ns` and `p99_ns` cover its latest
+**128 samples** (about two seconds at 60 samples/s, not a fixed time window).
+Percentiles use the rounded index `round((n - 1) * fraction)` in sorted history.
+Empty histories report zero; check `samples` to distinguish absence from a fast
+call. A probe which did not run keeps its previous last value. Integer duration
+conversions saturate at the wire type's maximum.
+
+#### Output costs and legacy counters
+
+| Field under `outputs.<name>` | Meaning |
+| --- | --- |
+| `frames_submitted` | Frames accepted by the backend; not proof of hardware presentation. |
+| `frames_no_damage` | Render attempts with no damage, not presented. |
+| `frames_skipped` | Attempts producing no frame, including a paused device or waiting for the nested host. |
+| `frames_late` | **Legacy submission-gap estimate**: more than 1.5 scheduler intervals, excluding gaps over 500 ms. Preserved for compatibility; neither actual stutter nor a missed-refresh count. |
+| `since_last_frame_us` | Age of the last submission when the request was answered. |
+| `last_render_us` | Latest backend render call, including no-damage/skipped calls. |
+| `mean_render_us`, `p95_render_us`, `p99_render_us` | Latest 128 **submitted** render-call durations. |
+| `last_sync_wait_us` | Explicit blocking GPU wait in the most recent render attempt; reset to zero when that attempt did not wait. |
+| `worst_sync_wait_us` | Longest explicit wait since startup. |
+| `render` | Timing summary of **all** backend render attempts. |
+| `scene` | Display element construction, including shader/cache preparation. |
+| `draw` | CPU wall time in Smithay rendering/damage/plane-selection operations, including failed operations. This is not GPU execution time. |
+| `submit` | CPU wall time in KMS queueing or nested submission, including failed attempts. |
+| `sync_wait` | Timing summary of actual explicit GPU waits; frames with no wait add no sample. |
+
+`scene`, `draw`, `submit` and `sync_wait` are contained in `render`. They need not
+sum to it: renderer binding, feedback collection and other bookkeeping remain
+in the enclosing call. A no-damage attempt can still build a scene and perform
+damage checks. Outputs are forgotten when unplugged; their counters restart on
+reconnection. A long `draw` can include driver blocking, but these CPU probes
+cannot determine the GPU's own execution time or client preparation latency.
+
+#### Actual presentation
+
+`outputs.<name>.presentation` separates actual DRM events from estimates:
+
 | Field | Meaning |
 | --- | --- |
-| `outputs.<name>.frames_submitted` | Frames handed to the display. |
-| `outputs.<name>.frames_no_damage` | Rendered frames with no damage, not presented. |
-| `outputs.<name>.frames_skipped` | Renders that produced no frame (paused session, lost device). |
-| `outputs.<name>.frames_late` | Frames that arrived later than one and a half refresh intervals after the previous one. This is what stutter looks like; the average rate hides it. |
-| `outputs.<name>.since_last_frame_us` | Time since the last submitted frame, measured when the request was answered. |
-| `outputs.<name>.last_render_us` | Duration of the most recent render call. |
-| `outputs.<name>.mean_render_us` | Mean render duration over the recent history. |
-| `outputs.<name>.p95_render_us` | 95th percentile render duration over the recent history (about two seconds at 60 Hz). A hitch shows up here while the mean still looks healthy. |
-| `outputs.<name>.last_sync_wait_us` | Most recent wait for the GPU to finish the frame. Nonzero only when the hardware cannot export a DRM fence; there the CPU must wait before queueing. |
-| `outputs.<name>.worst_sync_wait_us` | Slowest such wait since startup. |
-| `capture.frames` | Capture frames rendered for a client. |
-| `capture.unchanged` | Frames that found nothing to change and copied nothing. |
-| `capture.deferred` | Frames whose readback was completed on a later event loop iteration. |
-| `capture.dmabuf_frames` | Frames drawn straight into a client's DMA-BUF, with no readback. |
-| `capture.failed` | Frames that produced no image at all. |
-| `capture.bytes_read_back` | Bytes copied out of the framebuffer, over the process lifetime. |
-| `capture.last_time_us`, `capture.mean_time_us` | Capture duration, most recent and mean. |
-| `loop_time.iterations` | Event loop iterations recorded so far. |
-| `loop_time.last_total_ns` | Duration of the most recent iteration, including the three phases below. |
-| `loop_time.last_update_ns` | Cost of refreshing client state (`space.refresh`, layout tick, popup cleanup). |
-| `loop_time.last_render_ns` | Cost of building and drawing the queued frames. |
-| `loop_time.last_flush_ns` | Cost of flushing client connections. |
-| `loop_time.worst_total_ns` | Slowest iteration since startup. |
-| `loop_time.worst_phase` | Which phase dominated that iteration: `"update"`, `"render"` or `"flush"`. |
+| `drm_presented` | Completed DRM frames with a nonzero monotonic hardware timestamp. |
+| `drm_fallback` | Completed DRM frames lacking that timestamp; handler time is not used as hardware time. |
+| `estimated_vblanks` | Estimated-VBlank timer callbacks, including callbacks which release queued work. |
+| `nested_host_frames` | Winit host redraw boundaries; these are not actual presentation feedback. |
+| `headless_frames` | Synthetic headless frame boundaries. |
+| `last_timestamp_ns`, `last_sequence` | Hardware time and raw 32-bit DRM sequence of the latest completed DRM frame; null on fallback. Sequence zero is valid at wraparound. |
+| `last_sequence_delta` | Wrapping delta for the latest comparable pair; null without a comparable predecessor. |
+| `last_target_ns` | Animation sampling target stored for the successfully queued frame, on `CLOCK_MONOTONIC`; not a KMS deadline. |
+| `last_prediction_error_ns` | Signed actual-minus-target error: positive is late, negative is early; null without a target/hardware time. |
+| `refresh_interval_ns`, `vrr` | Nominal interval and VRR state captured at submission. The interval uses the mode's real refresh rate, without the scheduler's 30–240 Hz clamps; null when unknown. |
+| `idle_intervals` | Gaps over 500 ms outside the same continuous animation epoch, excluded from interval histories. |
+| `discontinuities` | Non-increasing timestamps, duplicate/backward sequences or inconsistent fixed-refresh sequence changes, excluded from interval histories. |
+| `animation_frames_late` | Fixed-refresh animation intervals over 1.5 nominal slots with sequence delta greater than one. |
+| `animation_missed_refreshes` | Sum of sequence delta minus one across those late animation intervals. |
+| `fixed_intervals` | Timing summary of comparable, non-idle fixed-refresh presentation spacing. |
+| `vrr_intervals` | Separate timing summary of comparable, non-idle VRR presentation spacing. |
+| `animation_intervals` | Fixed-refresh spacing when both submissions share one layout/Toast animation epoch. |
+| `prediction_error` | Absolute target error summary for fixed-refresh frames. |
+| `vrr_prediction_error` | Separate absolute target error summary for VRR frames. |
 
-Because every field is cumulative, read it twice and divide by the time between
-the reads to get rates:
+Only actual DRM timestamps form presentation intervals. Fallback timestamps,
+estimated boundaries, session pauses and mode/VRR changes break continuity.
+The first frame after a break contributes no interval. Sequence wraparound is
+supported. A gap between different animation epochs does not count as a missed
+animation refresh. A stall over 500 ms **within the same animation** remains in
+the animation history instead of being hidden as idle time.
+
+Animation epochs follow the existing **compositor-wide layout/Toast animation
+flag**. An animation on another output can therefore qualify an interval; this
+is a conservative baseline until scheduling becomes output-specific. Client
+video, animated cursor sprites and time-dependent shaders are not classified as
+layout animation. General fixed-refresh spacing includes on-demand client
+updates, so a 30 fps video's 33 ms spacing on a 60 Hz monitor is not itself
+evidence of compositor stutter. Under VRR, variable spacing is intentional and
+**never** increments fixed-refresh missed-frame counters. The VRR sampling
+target is generally "now", so VRR prediction error also includes production and
+presentation latency. Cold-start/fallback clock predictions may be imprecise;
+prediction error alone does not prove a dropped frame.
+
+#### Maintenance, layout, IPC and capture
+
+| Field | Meaning |
+| --- | --- |
+| `loop_time.iterations` | Completed post-dispatch callbacks. |
+| `loop_time.total` | Complete callback before calloop returns to dispatch. |
+| `loop_time.maintenance` | Output config, capture-session refresh, popup grabs, lock/focus maintenance, IPC events and idle inhibition. Contains `capture` and `ipc` below. |
+| `loop_time.capture` | Capture-session maintenance, including deferred SHM readback attempts. |
+| `loop_time.ipc` | Event-stream snapshot/diff/notification maintenance. |
+| `loop_time.update` | Space refresh, layout tick and popup cleanup. |
+| `loop_time.render` | Rendering all queued outputs. |
+| `loop_time.flush` | Flushing Wayland clients. |
+| `loop_time.last_total_ns`, `worst_total_ns` | Latest and slowest **complete post-dispatch callback**. These now include maintenance before client refresh, which older versions omitted. |
+| `loop_time.last_update_ns`, `last_render_ns`, `last_flush_ns` | Latest duration of the corresponding phase, preserving their earlier boundaries. |
+| `loop_time.worst_phase` | Dominant outer phase of the worst callback: `maintenance`, `update`, `render` or `flush`. |
+| `layout.relayout` | Full relayout calls, including JavaScript layout evaluation and space updates, whether invoked during dispatch or maintenance. |
+| `layout.tick` | Layout ticks, including any requested relayout. |
+| `ipc_requests` | Request parsing, handling, reply serialization and enqueueing during dispatch, including initial EventStream snapshots. Excludes socket I/O. The current Metrics reply contains the cost of earlier requests, not itself. |
+| `capture.frames`, `unchanged`, `deferred`, `dmabuf_frames`, `failed` | Capture attempts after scene construction and their initial outcomes. Deferred means queued, not yet completed. |
+| `capture.bytes_read_back` | SHM readback bytes, including successfully completed deferred frames. DMA-BUF frames copy no bytes here. |
+| `capture.last_time_us`, `mean_time_us` | Latest and lifetime mean work duration after capture scene construction; deferred completion is separate. |
+| `capture.scene` | Capture element construction or lookup of the iteration's cached elements. |
+| `capture.work` | Initial capture work after scene construction, including failures. |
+| `capture.readback` | Deferred readback attempts, including readiness polls and failures. |
+| `capture.deferred_latency` | Time from deferring a capture to successful completion, including GPU progress and time between event-loop polls; not pure GPU time. |
+| `capture.readback_completed`, `readback_failed` | Successfully completed deferred frames and failed readback attempts. |
+
+The callback probe excludes calloop event-source dispatch and its blocking
+wait. Layout, capture and IPC request probes can also run during dispatch, and
+overlap whichever callback contains them; **do not sum nested probes**. CPU
+readback time does not include time the GPU spends working between polls.
+These measurements cannot directly give input-to-photon latency or the cost of
+every input/protocol event handler.
+
+#### Collecting comparable baselines
+
+Use the same release build profile, config, effects, outputs, modes and VRR
+setting on both revisions. Test idle/cursor motion, dragging/resizing,
+workspace animation, client scrolling/video and capture separately; repeat on
+mixed-refresh outputs. Preserve which backend and capture buffer type were used.
+Warm the intended scene before collecting at least 128 relevant samples; small
+sample counts cannot give a useful tail percentile. Restart between independent
+scenarios when lifetime maxima or counters must be compared directly.
 
 ```sh
-a=$(poly msg metrics --json); sleep 5; b=$(poly msg metrics --json)
+poly msg metrics --json > before.json
+# Exercise one repeatable scenario, then take another snapshot.
+poly msg metrics --json > after.json
 ```
+
+For cumulative counters and timing totals, use `after - before`, with
+`(after.uptime_ns - before.uptime_ns) / 1e9` as elapsed seconds. An interval mean
+cost is `delta(total_ns) / delta(samples)` when the sample count is nonzero.
+**Do not subtract percentiles, maxima, last values or recent-history means**;
+they are snapshot summaries. Check counters and output names for restarts or
+hotplug before subtracting. A subscriber or frequent Metrics polling itself
+adds work, so keep polling and event subscriptions identical in A/B runs.
+Hardware presentation baselines require a native DRM session. Headless and
+nested runs validate collection and IPC, not actual scanout smoothness.
 
 ### `OutputConfigChanged`
 

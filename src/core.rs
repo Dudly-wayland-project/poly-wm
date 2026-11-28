@@ -908,6 +908,11 @@ impl Core {
         return self.monotonic_start + self.start_time.elapsed();
     }
 
+    /// Map an animation sampling instant onto CLOCK_MONOTONIC for metrics.
+    pub fn monotonic_at_instant(&self, time: Instant) -> Duration {
+        return self.monotonic_start + time.saturating_duration_since(self.start_time);
+    }
+
     /// Map a `CLOCK_MONOTONIC` timestamp onto this process's [`Instant`] timeline.
     pub fn instant_at_monotonic(&self, time: Duration) -> Instant {
         return self.start_time + time.saturating_sub(self.monotonic_start);

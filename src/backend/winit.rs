@@ -162,6 +162,12 @@ impl Winit {
                     // The host is ready for a frame; the drawing itself happens
                     // in the event loop callback, see `Winit::render`.
                     WinitEvent::Redraw => {
+                        state
+                            .core
+                            .metrics
+                            .output(&event_output)
+                            .presentation
+                            .nested_host_frame();
                         if let Backend::Winit(winit) = &mut state.backend {
                             winit.host_frame_ready = true;
                         }
@@ -266,15 +272,26 @@ impl Winit {
                         .map(|color| return color.to_floats());
                 })
                 .unwrap_or([0.1, 0.1, 0.1, 1.0]);
+            let scene_started = Instant::now();
             let elements =
                 render::output_elements(core, renderer, &self.output, true, now, background);
-            let result = match self.damage_tracker.render_output(
+            core.metrics
+                .output(output)
+                .scene
+                .record(scene_started.elapsed());
+            let draw_started = Instant::now();
+            let rendered = self.damage_tracker.render_output(
                 renderer,
                 &mut framebuffer,
                 age,
                 &elements,
                 background,
-            ) {
+            );
+            core.metrics
+                .output(output)
+                .draw
+                .record(draw_started.elapsed());
+            let result = match rendered {
                 Ok(result) => result,
                 Err(err) => {
                     warn!("error rendering to the winit window: {err:?}");
@@ -297,7 +314,13 @@ impl Winit {
             return RenderResult::NoDamage;
         };
         trace!("presenting a frame with {} damage rects", damage.len());
-        if let Err(err) = self.backend.submit(Some(&damage)) {
+        let submit_started = Instant::now();
+        let submitted = self.backend.submit(Some(&damage));
+        core.metrics
+            .output(output)
+            .submit
+            .record(submit_started.elapsed());
+        if let Err(err) = submitted {
             warn!("error presenting the winit window: {err:?}");
             return RenderResult::Skipped;
         }
