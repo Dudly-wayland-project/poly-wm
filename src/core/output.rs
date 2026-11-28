@@ -352,6 +352,7 @@ fn set_mode(
 /// Everything that has to happen after an output changed size, scale or
 /// transform.
 fn settle(state: &mut State, output: &Output) {
+    state.core.ipc.invalidation.outputs();
     // `LayerMap` caches its non-exclusive zone from the old mode, and the layout
     // work area reads that cache.
     layer_map_for_output(output).arrange();

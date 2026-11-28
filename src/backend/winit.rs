@@ -118,6 +118,7 @@ impl Winit {
         );
         output.set_preferred(mode);
         core.space.map_output(&output, (0, 0));
+        core.ipc.invalidation.outputs();
 
         let damage_tracker = OutputDamageTracker::from_output(&output);
 
@@ -149,6 +150,7 @@ impl Winit {
                             None,
                         );
                         event_output.set_preferred(mode);
+                        state.core.ipc.invalidation.outputs();
                         // `LayerMap` caches its non-exclusive zone (created
                         // from the old mode); the layout work area reads that
                         // cache, so without rearranging it the windows keep

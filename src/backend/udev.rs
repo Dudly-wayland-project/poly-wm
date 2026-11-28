@@ -430,6 +430,7 @@ impl Udev {
         for (_, output_device) in device.outputs {
             let output = output_device.output.clone();
             core.space.unmap_output(&output);
+            core.ipc.invalidation.outputs();
             if let Some(state) = core.output_state.remove(&output) {
                 if let Some(global) = state.global {
                     core.display_handle.remove_global::<State>(global);
@@ -508,6 +509,7 @@ impl Udev {
         for mode in connector.modes() {
             output.add_mode(WlMode::from(*mode));
         }
+        core.ipc.invalidation.outputs();
         debug!(
             "modes of connector {:?} changed, {} mode(s) now",
             connector.handle(),
@@ -600,6 +602,7 @@ impl Udev {
             .into();
         output.change_current_state(Some(wl_mode), None, None, Some(position));
         core.space.map_output(&output, position);
+        core.ipc.invalidation.outputs();
         output.user_data().insert_if_missing(|| {
             return UdevOutputId { node, crtc };
         });
@@ -678,6 +681,7 @@ impl Udev {
                 warn!("error initializing output {output_name}: {err}");
                 output.leave_all();
                 core.space.unmap_output(&output);
+                core.ipc.invalidation.outputs();
                 core.display_handle.remove_global::<State>(global);
                 core.output_state.remove(&output);
                 core.lock_backgrounds.remove(&output);
@@ -739,6 +743,7 @@ impl Udev {
         let output = output_device.output.clone();
         drop(output_device);
         core.space.unmap_output(&output);
+        core.ipc.invalidation.outputs();
         if let Some(state) = core.output_state.remove(&output) {
             if let Some(global) = state.global {
                 core.display_handle.remove_global::<State>(global);

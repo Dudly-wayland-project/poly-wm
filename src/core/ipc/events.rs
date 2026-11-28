@@ -1,22 +1,31 @@
 //! Snapshots and event-stream diffing (`docs/ipc.md`).
 //!
-//! The compositor keeps one [`EventStreamState`] as the baseline of what its
-//! clients know, and compares the live state against it. Every difference
-//! becomes an [`Event`], and the baseline is then replaced by the live state, so
-//! the next comparison starts from what the clients have.
+//! The compositor keeps one [`poly_ipc::EventStreamState`] as the baseline of
+//! what its clients know, and compares the live state against it. Every
+//! difference becomes an [`Event`], and the baseline is then replaced by the
+//! live state, so the next comparison starts from what the clients have.
 //!
-//! Diffing the state instead of emitting an event from every place that mutates
-//! it has two advantages: nothing can be forgotten (a code path that changes
-//! windows without telling anyone still produces the right event), and outputs
-//! are covered without a hook for every backend (`winit` resizes, DRM hotplugs
-//! and headless mode changes all show up in the same snapshot).
+//! Mutation owners invalidate window, workspace or output categories. The IPC
+//! phase rebuilds only those categories and keeps the existing diff semantics
+//! and event order. Geometry-only animation ticks do not invalidate snapshots;
+//! focus is checked by window id and output handle on each subscribed refresh.
+//!
+//! Layout changes are invalidated by `LayoutManager::relayout` and the mapping,
+//! floating and cross-output paths that bypass it. Metadata changes use
+//! `window::update_foreign_toplevel`; output configuration uses `output::settle`
+//! and each backend invalidates its own topology, mode-list and resize changes.
 
 use std::collections::HashSet;
 
 use poly_ipc::{Event, FullscreenMode, Mode, Output, Window, Workspace};
+use tracing::trace;
 
+use super::invalidation::Focus;
 use crate::core::layout::LayoutManager;
 use crate::state::State;
+
+#[cfg(test)]
+pub(super) mod tests;
 
 /// The connected outputs, in the order the space holds them.
 pub fn outputs(state: &State) -> Vec<Output> {
@@ -174,43 +183,66 @@ pub fn focused_window(state: &State) -> Option<Window> {
 
 /// Replace the baseline with the live state, without emitting anything.
 ///
-/// Called when a client starts streaming: it gets the whole state instead of
-/// the difference against a state it never saw.
+/// Called when the first client starts streaming. Later subscribers first flush
+/// pending differences to existing clients, then replicate the shared baseline.
 pub fn resync(state: &mut State) {
+    let focus = Focus::capture(state);
     let workspaces = workspaces(state);
     let windows = windows(state);
     let outputs = outputs(state);
-    let events = &mut state.core.ipc.events;
-
-    events.workspaces.workspaces = workspaces;
-    events.windows.windows = windows;
-    events.outputs.outputs = outputs
+    let ipc = &mut state.core.ipc;
+    ipc.events.workspaces.workspaces = workspaces;
+    ipc.events.windows.windows = windows;
+    ipc.events.outputs.outputs = outputs
         .into_iter()
         .map(|output| return (output.name.clone(), output))
         .collect();
+    ipc.invalidation.take(focus);
 }
 
 /// The events that describe the difference between the live state and the
 /// baseline, and the baseline updated to the live state.
 pub fn diff(state: &mut State) -> Vec<Event> {
+    let focus = Focus::capture(state);
+    let dirty = state.core.ipc.invalidation.take(focus);
     let mut events = Vec::new();
-
-    let live_workspaces = workspaces(state);
-    diff_workspaces(
-        &state.core.ipc.events.workspaces.workspaces,
-        &live_workspaces,
-        &mut events,
+    if dirty.is_empty() {
+        return events;
+    }
+    trace!(
+        windows = dirty.windows,
+        workspaces = dirty.workspaces,
+        outputs = dirty.outputs,
+        "refreshing IPC snapshots"
     );
-    state.core.ipc.events.workspaces.workspaces = live_workspaces;
 
-    let live_windows = windows(state);
-    diff_windows(
-        &state.core.ipc.events.windows.windows,
-        &live_windows,
-        &mut events,
-    );
-    state.core.ipc.events.windows.windows = live_windows;
+    if dirty.workspaces {
+        let live_workspaces = workspaces(state);
+        diff_workspaces(
+            &state.core.ipc.events.workspaces.workspaces,
+            &live_workspaces,
+            &mut events,
+        );
+        state.core.ipc.events.workspaces.workspaces = live_workspaces;
+    }
 
+    if dirty.windows {
+        let live_windows = windows(state);
+        diff_windows(
+            &state.core.ipc.events.windows.windows,
+            &live_windows,
+            &mut events,
+        );
+        state.core.ipc.events.windows.windows = live_windows;
+    }
+
+    if dirty.outputs {
+        diff_outputs(state, &mut events);
+    }
+    return events;
+}
+
+fn diff_outputs(state: &mut State, events: &mut Vec<Event>) {
     let live_outputs = outputs(state);
     let known_outputs = &mut state.core.ipc.events.outputs.outputs;
     for output in &live_outputs {
@@ -242,8 +274,6 @@ pub fn diff(state: &mut State) -> Vec<Event> {
         .into_iter()
         .map(|output| return (output.name.clone(), output))
         .collect();
-
-    return events;
 }
 
 /// Workspace differences.

@@ -9,6 +9,7 @@
 //! what a workspace or a window looks like.
 
 pub mod events;
+mod invalidation;
 mod server;
 
 use poly_ipc::Event;
@@ -21,7 +22,8 @@ use crate::state::State;
 ///
 /// Called from the event loop after the focus bookkeeping, so that a focus change
 /// reaches clients in the same frame it happened. Cheap when nobody listens: the
-/// snapshot is not even built.
+/// snapshot is not even built. With subscribers, only invalidated categories
+/// are rebuilt; focus is checked without cloning window or output metadata.
 pub fn refresh(state: &mut State) {
     if !state.core.ipc.has_stream() {
         return;

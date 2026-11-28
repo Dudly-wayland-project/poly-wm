@@ -610,6 +610,14 @@ matter whether they came from IPC, keybindings, configuration reloads or
 backend hotplug. Window geometry is not part of this state model, so a layout
 changing rectangles does not produce a geometry event.
 
+Window, workspace and output snapshots are invalidated separately, and changes
+within one dispatch batch are coalesced before the existing snapshot diff runs.
+Focus changes are checked on each subscribed refresh using window ids and output
+handles. Pointer motion within the same focused output and geometry-only
+animation ticks do not rebuild event-stream snapshots. Direct queries still
+read the live state. Before a new subscriber receives its initial snapshot,
+pending differences are sent to existing subscribers so none lose an update.
+
 A slow event client that cannot keep up is disconnected rather than allowed to
 stall the compositor. Reconnect and request the stream again to get a fresh
 snapshot. Query connections only queue replies to requests they sent, so a

@@ -64,6 +64,7 @@ impl Headless {
         );
         output.set_preferred(mode);
         core.space.map_output(&output, (0, 0));
+        core.ipc.invalidation.outputs();
 
         return Ok(Self {
             outputs: vec![output],

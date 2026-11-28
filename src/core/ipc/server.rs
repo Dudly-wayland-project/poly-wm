@@ -113,6 +113,8 @@ pub struct IpcServer {
     connections: Vec<Rc<RefCell<Connection>>>,
     /// What the clients have been told so far (`ipc::events::diff`).
     pub(crate) events: EventStreamState,
+    /// Categories changed since the last event-stream refresh.
+    pub(crate) invalidation: super::invalidation::Invalidation,
 }
 
 impl IpcServer {
@@ -532,7 +534,13 @@ fn xwayland_status(state: &State) -> poly_ipc::XwaylandStatus {
 
 /// Turn the connection into an event stream and send the full state.
 fn start_stream(state: &mut State, connection: &Rc<RefCell<Connection>>) {
-    super::events::resync(state);
+    if state.core.ipc.has_stream() {
+        // Existing subscribers must receive pending changes before the new
+        // subscriber copies their baseline, even within one dispatch batch.
+        super::refresh(state);
+    } else {
+        super::events::resync(state);
+    }
     let events = state.core.ipc.events.replicate();
     {
         let mut connection = connection.borrow_mut();
@@ -591,5 +599,130 @@ pub(crate) fn send(state: &mut State, events: &[Event]) {
             connection.flush();
         }
         ipc.prune(&handle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    use super::*;
+
+    fn connection(state: &mut State) -> (Rc<RefCell<Connection>>, BufReader<UnixStream>) {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let connection = Rc::new(RefCell::new(Connection {
+            writer,
+            token: None,
+            input: Vec::new(),
+            output: VecDeque::new(),
+            written: 0,
+            streaming: false,
+            dead: false,
+        }));
+        state.core.ipc.connections.push(connection.clone());
+        return (connection, BufReader::new(reader));
+    }
+
+    fn read_json(reader: &mut BufReader<UnixStream>) -> serde_json::Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        return serde_json::from_str(&line).unwrap();
+    }
+
+    fn subscribe(
+        state: &mut State,
+        connection: &Rc<RefCell<Connection>>,
+        reader: &mut BufReader<UnixStream>,
+    ) -> EventStreamState {
+        handle_request(state, connection, "\"EventStream\"");
+        assert_eq!(read_json(reader), serde_json::json!({"Ok": "Handled"}));
+        let mut replica = EventStreamState::default();
+        for _ in 0..4 {
+            let event = serde_json::from_value(read_json(reader)).unwrap();
+            assert!(replica.apply(event).is_none());
+        }
+        return replica;
+    }
+
+    #[test]
+    fn a_new_subscriber_does_not_hide_pending_changes_from_an_existing_one() {
+        let (_event_loop, _display, mut state) = super::super::events::tests::headless();
+        let (first, mut first_reader) = connection(&mut state);
+        let mut first_state = subscribe(&mut state, &first, &mut first_reader);
+        assert_eq!(first_state.active_workspace().unwrap().index, 1);
+
+        LayoutManager::focus_workspace(&mut state, 3);
+        // A second subscription in this dispatch batch must broadcast the
+        // pending workspace change before it replicates the shared baseline.
+        let (second, mut second_reader) = connection(&mut state);
+        let second_state = subscribe(&mut state, &second, &mut second_reader);
+        let event: Event = serde_json::from_value(read_json(&mut first_reader)).unwrap();
+        assert!(matches!(event, Event::WorkspacesChanged { .. }));
+        assert!(first_state.apply(event).is_none());
+        assert_eq!(
+            first_state.workspaces.workspaces,
+            second_state.workspaces.workspaces
+        );
+        assert_eq!(second_state.active_workspace().unwrap().index, 3);
+        assert!(super::super::events::diff(&mut state).is_empty());
+
+        let output_storage = state.core.ipc.events.outputs.outputs["headless"]
+            .name
+            .as_ptr();
+        let workspace_storage = state.core.ipc.events.workspaces.workspaces.as_ptr();
+        let (third, mut third_reader) = connection(&mut state);
+        let third_state = subscribe(&mut state, &third, &mut third_reader);
+        assert_eq!(
+            third_state.workspaces.workspaces,
+            second_state.workspaces.workspaces
+        );
+        assert_eq!(
+            state.core.ipc.events.outputs.outputs["headless"]
+                .name
+                .as_ptr(),
+            output_storage
+        );
+        assert_eq!(
+            state.core.ipc.events.workspaces.workspaces.as_ptr(),
+            workspace_storage
+        );
+    }
+
+    #[test]
+    fn direct_queries_are_live_before_pending_snapshot_changes_are_broadcast() {
+        let (_event_loop, _display, mut state) = super::super::events::tests::headless();
+        super::super::events::resync(&mut state);
+        LayoutManager::focus_workspace(&mut state, 3);
+        crate::core::output::apply(&mut state, "headless", poly_ipc::OutputAction::Scale(1.5));
+        assert_eq!(state.core.ipc.events.active_workspace().unwrap().index, 1);
+        assert_eq!(state.core.ipc.events.outputs.outputs["headless"].scale, 1.0);
+        let Ok(Response::Workspaces(workspaces)) = process_request(&mut state, Request::Workspaces)
+        else {
+            panic!("expected live workspaces");
+        };
+        assert_eq!(
+            workspaces
+                .iter()
+                .find(|workspace| return workspace.is_focused)
+                .unwrap()
+                .index,
+            3
+        );
+        let Ok(Response::Outputs(outputs)) = process_request(&mut state, Request::Outputs) else {
+            panic!("expected live outputs");
+        };
+        assert_eq!(outputs["headless"].scale, 1.5);
+        // Queries must neither consume the pending dirty bits nor advance the
+        // baseline used by subscribers.
+        assert_eq!(state.core.ipc.events.active_workspace().unwrap().index, 1);
+        assert_eq!(state.core.ipc.events.outputs.outputs["headless"].scale, 1.0);
+        assert!(!super::super::events::diff(&mut state).is_empty());
+        assert_eq!(state.core.ipc.events.active_workspace().unwrap().index, 3);
+        assert_eq!(state.core.ipc.events.outputs.outputs["headless"].scale, 1.5);
     }
 }

@@ -1142,6 +1142,8 @@ impl LayoutManager {
             .unwrap_or(true);
         let output = open_output(state, rule)?;
         let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
+        // Prediction may also adopt windows left behind by a removed output.
+        state.core.ipc.invalidation.layout();
         ensure_all_outputs(&mut state.core.layout, &outputs);
         state.core.layout.ensure_output(&output);
         let area = Self::layout_area(state, &output)?;
@@ -1352,6 +1354,7 @@ impl LayoutManager {
             app_id.unwrap_or(""),
             output_name,
         );
+        state.core.ipc.invalidation.layout();
         state.core.queue_redraw_all();
         return id;
     }
@@ -1426,6 +1429,7 @@ impl LayoutManager {
             }
         }
         manager.dirty_space = true;
+        state.core.ipc.invalidation.layout();
         state.core.queue_redraw_all();
     }
 
@@ -1514,6 +1518,9 @@ impl LayoutManager {
     pub fn relayout(state: &mut State) {
         let started = Instant::now();
         Self::relayout_inner(state);
+        // Arrangement may change membership, layout fallback or window flags.
+        // Animation ticks and floating geometry updates bypass this path.
+        state.core.ipc.invalidation.layout();
         state.core.metrics.layout_relayout.record(started.elapsed());
         return;
     }
@@ -2897,6 +2904,7 @@ impl LayoutManager {
             }
         }
         state.core.layout.dirty_space = true;
+        state.core.ipc.invalidation.layout();
         state.core.queue_redraw_all();
     }
 
@@ -3429,6 +3437,7 @@ impl LayoutManager {
             }
         }
         state.core.layout.dirty_space = true;
+        state.core.ipc.invalidation.layout();
         state.core.queue_redraw_all();
     }
 

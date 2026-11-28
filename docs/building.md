@@ -290,6 +290,42 @@ A full headless IPC test is described in [AGENTS.md](../AGENTS.md), section 4.
 It starts the headless backend with a private `XDG_RUNTIME_DIR`, waits for
 `poly.*.sock`, and sends a request such as `"Version"`.
 
+For an isolated event-stream regression with real xdg-shell windows, run:
+
+```sh
+cargo build --workspace
+python3 tools/ipc-smoke/smoke.py
+```
+
+This needs Python 3, a C compiler, `pkg-config`, `wayland-scanner` and the
+`wayland-client`/`wayland-protocols` development files. The script builds its
+small client in a private artifacts directory and starts a headless Poly.
+It compares subscriber replicas with live queries after title/app-id changes,
+minimize/restore, floating/fullscreen, workspace and output changes,
+scripted layout switching, client fullscreen/minimize requests, configuration
+reload, unmap/remap and disconnect. It also checks subscriptions
+in the same dispatch batch and resubscription after an unsubscribed change.
+With the default debug binary, IPC trace logging verifies that unchanged
+requests and surface commits do not rebuild snapshots. Use `--windows 32` for
+a larger window set. Logs and results stay in the printed artifacts directory;
+these are correctness checks, not native DRM performance measurements.
+
+To compare unchanged subscribed IPC refresh costs against a saved P0/P1 binary,
+build both binaries with the same profile and run, for example:
+
+```sh
+python3 tools/ipc-smoke/smoke.py --poly /path/to/baseline/poly --windows 32 --cost-only
+python3 tools/ipc-smoke/smoke.py --poly target/debug/poly --windows 32 --cost-only
+```
+
+This disables trace logging, warms up 128 requests, then issues 2,000 `Version`
+requests over one persistent connection while a second connection subscribes.
+It reports the difference in `Metrics.loop_time.ipc` totals and sample counts,
+plus nanoseconds per subscribed refresh; `--requests` adjusts the workload.
+Repeat in alternating order on an otherwise quiet machine. This measures only
+the IPC refresh phase in a synthetic headless workload, not frame latency,
+hardware presentation or whole-compositor CPU time.
+
 To check SHM capture pixels in a private nested session, install Weston (including
 `weston-simple-shm`) and Python 3, then run:
 

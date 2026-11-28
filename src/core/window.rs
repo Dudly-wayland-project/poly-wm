@@ -268,6 +268,9 @@ fn create_foreign_toplevel(state: &mut State, window: &Window, root: &WlSurface,
 
 /// Update the taskbar entry after the client changed its title or app id.
 pub fn update_foreign_toplevel(state: &mut State, root: &WlSurface) {
+    if state.core.layout.by_root(root).is_some() {
+        state.core.ipc.invalidation.windows();
+    }
     let Some(handle) = state.core.foreign_toplevels.get(root) else {
         return;
     };
