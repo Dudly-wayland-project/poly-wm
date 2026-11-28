@@ -4,7 +4,9 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
+use poly_config::{Config, ConfigSource, ModKey};
 use smithay::desktop::Window;
+use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 use smithay::reexports::wayland_server::protocol::{
     wl_compositor::WlCompositor, wl_surface::WlSurface,
@@ -13,15 +15,42 @@ use smithay::reexports::wayland_server::{Display, Resource as _};
 use smithay::wayland::GlobalData;
 use smithay::wayland::shell::xdg::XdgWmBaseUserData;
 
+use crate::backend::{Backend, headless::Headless};
+use crate::core::Core;
 use crate::core::display::ClientState;
 use crate::core::layout::LayoutManager;
 use crate::state::State;
+
+/// Keep the event loop and display alive for the state's protocol globals.
+pub(crate) fn headless() -> (EventLoop<'static, State>, Display<State>, State) {
+    let event_loop = EventLoop::try_new().unwrap();
+    let display = Display::new().unwrap();
+    let mut core = Core::new(
+        &event_loop,
+        display.handle(),
+        Config::default(),
+        None,
+        ConfigSource::Default(None),
+        ModKey::Super,
+    )
+    .unwrap();
+    let backend = Backend::Headless(Headless::new(&mut core).unwrap());
+    return (
+        event_loop,
+        display,
+        State {
+            backend,
+            core,
+            capture: crate::core::capture::CaptureState::new(),
+        },
+    );
+}
 
 /// Construct and map one xdg-toplevel through Smithay's normal request handlers.
 ///
 /// Only the three construction requests need a wire client here. The returned
 /// socket keeps its resources alive while tests exercise layout mutations.
-pub(super) fn mapped_window(
+pub(crate) fn mapped_window(
     display: &mut Display<State>,
     state: &mut State,
 ) -> (UnixStream, Window) {

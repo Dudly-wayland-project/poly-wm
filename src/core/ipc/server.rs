@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn a_new_subscriber_does_not_hide_pending_changes_from_an_existing_one() {
-        let (_event_loop, _display, mut state) = super::super::events::tests::headless();
+        let (_event_loop, _display, mut state) = crate::core::test_support::headless();
         let (first, mut first_reader) = connection(&mut state);
         let mut first_state = subscribe(&mut state, &first, &mut first_reader);
         assert_eq!(first_state.active_workspace().unwrap().index, 1);
@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn direct_queries_are_live_before_pending_snapshot_changes_are_broadcast() {
-        let (_event_loop, _display, mut state) = super::super::events::tests::headless();
+        let (_event_loop, _display, mut state) = crate::core::test_support::headless();
         super::super::events::resync(&mut state);
         LayoutManager::focus_workspace(&mut state, 3);
         crate::core::output::apply(&mut state, "headless", poly_ipc::OutputAction::Scale(1.5));

@@ -326,6 +326,21 @@ Repeat in alternating order on an otherwise quiet machine. This measures only
 the IPC refresh phase in a synthetic headless workload, not frame latency,
 hardware presentation or whole-compositor CPU time.
 
+To compare layout arrangement costs against a saved binary built with the same
+profile, run:
+
+```sh
+python3 tools/layout-bench/bench.py \
+  --baseline /path/to/baseline/poly --candidate target/release/poly \
+  --windows 32 --workspaces 1 --requests 2000 --rounds 2
+```
+
+The runner uses fresh headless processes in ABBA order for native columns and
+a scripted layout. It compares deltas of P0 `layout.relayout` totals and sample
+counts; it does not measure scene construction or display latency. See
+[the layout benchmark guide](../tools/layout-bench/README.md) for setup,
+additional workloads and measurement limits.
+
 To check SHM capture pixels in a private nested session, install Weston (including
 `weston-simple-shm`) and Python 3, then run:
 

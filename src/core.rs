@@ -27,6 +27,9 @@ pub mod render;
 pub mod ui;
 pub mod window;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::mem;

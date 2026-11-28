@@ -373,6 +373,16 @@ impl Workspace {
     }
 }
 
+/// Membership needed by both native and scripted layouts. Window metadata is
+/// collected separately, only when a script actually needs a context.
+struct WorkspaceLayoutInput {
+    workspace: LayoutWorkspace,
+    layout_name: String,
+    tiled: Vec<u64>,
+    floating: Vec<u64>,
+    fullscreen: Vec<u64>,
+}
+
 /// The window `workspace` should focus, skipping minimized windows.
 ///
 /// Floating windows come first (they are on top), then the last tiled one.
@@ -885,14 +895,14 @@ impl LayoutManager {
     ///
     /// Windows on inactive workspaces are included: they are projected one
     /// screen away, and the caller decides whether that is worth drawing (the
-    /// renderer skips whatever misses the output rectangle).
+    /// renderer skips whatever misses the output rectangle). `view` must be
+    /// this output's projection at `now`, shared with the rest of the scene.
     pub fn windows_on_output(
         &self,
         output: &smithay::output::Output,
-        area: Rectangle<i32, Logical>,
+        view: &WorkspaceView,
         now: Instant,
     ) -> Vec<PlacedWindow<'_>> {
-        let view = self.view(output, area, now);
         let mut result = Vec::new();
         let Some(layout) = self.outputs.get(output) else {
             return result;
@@ -930,12 +940,12 @@ impl LayoutManager {
         }
         for (index, workspace) in layout.workspaces.iter().enumerate() {
             for id in &workspace.tiled {
-                push(self, &view, now, &mut result, *id, index);
+                push(self, view, now, &mut result, *id, index);
             }
         }
         for (index, workspace) in layout.workspaces.iter().enumerate() {
             for id in &workspace.floating {
-                push(self, &view, now, &mut result, *id, index);
+                push(self, view, now, &mut result, *id, index);
             }
         }
         return result;
@@ -1531,8 +1541,7 @@ impl LayoutManager {
         if outputs.is_empty() {
             return;
         }
-        let outputs_all = state.core.space.outputs().cloned().collect::<Vec<_>>();
-        ensure_all_outputs(&mut state.core.layout, &outputs_all);
+        ensure_all_outputs(&mut state.core.layout, &outputs);
         state.core.layout.assign_workspace_ids();
 
         let mut desired: HashMap<u64, Rectangle<i32, Logical>> = HashMap::new();
@@ -1584,19 +1593,22 @@ impl LayoutManager {
         focused: Option<u64>,
     ) -> HashMap<u64, Rectangle<i32, Logical>> {
         let mut desired = HashMap::new();
-        let Some((context, tiled, floating, layout_name)) =
-            Self::workspace_context(state, output, index, area, now, focused)
-        else {
+        let Some(input) = state.core.layout.workspace_layout_input(output, index) else {
             return desired;
         };
+        let layout_name = &input.layout_name;
 
         let mut script_result = None;
         let mut script_error = None;
         // The built-in `columns` stack is not a `LayoutProgram`: only
-        // ask the script bridge when the workspace really names one.
+        // build metadata and ask the bridge for an actual scripted layout.
         if let Some(programs) = &state.core.layout.programs {
-            if programs.has(&layout_name) {
-                match programs.arrange(&layout_name, &context) {
+            if programs.has(layout_name) {
+                let context = state
+                    .core
+                    .layout
+                    .workspace_context(output, area, now, focused, &input);
+                match programs.arrange(layout_name, &context) {
                     Ok(result) => script_result = Some(result),
                     Err(err) => script_error = Some(err.to_string()),
                 }
@@ -1613,27 +1625,32 @@ impl LayoutManager {
         }
 
         let handles_fullscreen =
-            state.core.layout.handles_fullscreen(&layout_name) && script_result.is_some();
+            state.core.layout.handles_fullscreen(layout_name) && script_result.is_some();
         if let Some(result) = &script_result {
-            let expected = context.windows.iter().map(|window| return window.id);
+            let expected = input
+                .tiled
+                .iter()
+                .filter(|id| return !input.fullscreen.contains(id));
             for id in expected {
-                let key = format!("missing:{}:{index}:{layout_name}:{id}", output.name());
-                if !result.contains_key(&id) && state.core.layout.warned.insert(key) {
-                    warn!(
-                        "layout {layout_name:?} on {} workspace {index} did not return window {id}; keeping its geometry",
-                        output.name()
-                    );
+                if !result.contains_key(id) {
+                    let key = format!("missing:{}:{index}:{layout_name}:{id}", output.name());
+                    if state.core.layout.warned.insert(key) {
+                        warn!(
+                            "layout {layout_name:?} on {} workspace {index} did not return window {id}; keeping its geometry",
+                            output.name()
+                        );
+                    }
                 }
             }
         }
 
-        let fallback = column_layout(
-            &tiled,
-            &context.fullscreen,
-            area,
-            state.core.config.general.gap,
-        );
-        for id in tiled.iter().copied().chain(floating.iter().copied()) {
+        let mut fallback = None;
+        for id in input
+            .tiled
+            .iter()
+            .copied()
+            .chain(input.floating.iter().copied())
+        {
             let Some(window) = state.core.layout.windows.get(&id) else {
                 continue;
             };
@@ -1651,6 +1668,16 @@ impl LayoutManager {
             {
                 from_layout_rect(*rect)
             } else if window.tiled {
+                // A partial script result still falls back to the columns of
+                // the whole workspace, not just the windows it omitted.
+                let fallback = fallback.get_or_insert_with(|| {
+                    return column_layout(
+                        &input.tiled,
+                        &input.fullscreen,
+                        area,
+                        state.core.config.general.gap,
+                    );
+                });
                 fallback
                     .get(&id)
                     .copied()
@@ -1693,19 +1720,22 @@ impl LayoutManager {
         output: &smithay::output::Output,
         entry: &LayoutWindow,
     ) -> Option<usize> {
+        let programs = state.core.layout.programs.as_ref()?;
+        // Native columns always append and need no script context.
+        if !programs.has(state.core.layout.layout_name(output)?) {
+            return None;
+        }
         let area = Self::layout_area(state, output)?;
         let index = state.core.layout.active_workspace(output);
         let now = Instant::now();
         let focused = focused_id(state);
-        let (context, _, _, layout_name) =
-            Self::workspace_context(state, output, index, area, now, focused)?;
-        let programs = state.core.layout.programs.as_ref()?;
-        // The built-in column stack is not a `LayoutProgram`, so it has no
-        // `insert` hook and must not reach the error path below.
-        if !programs.has(&layout_name) {
-            return None;
-        }
-        return match programs.insert(&layout_name, &context, entry) {
+        let input = state.core.layout.workspace_layout_input(output, index)?;
+        let context = state
+            .core
+            .layout
+            .workspace_context(output, area, now, focused, &input);
+        let layout_name = &input.layout_name;
+        return match programs.insert(layout_name, &context, entry) {
             Ok(index) => index,
             Err(err) => {
                 warn!("layout {layout_name:?} insert() failed: {err}");
@@ -1714,28 +1744,20 @@ impl LayoutManager {
         };
     }
 
-    /// Build the script context for one workspace.
-    ///
-    /// Returns the context plus the workspace's tiled and floating lists and
-    /// its layout name, which the arrange loop needs after the call.
-    fn workspace_context(
-        state: &State,
+    /// Collect layout membership without querying client metadata or hints.
+    fn workspace_layout_input(
+        &self,
         output: &smithay::output::Output,
         index: usize,
-        area: Rectangle<i32, Logical>,
-        now: Instant,
-        focused: Option<u64>,
-    ) -> Option<(LayoutContext, Vec<u64>, Vec<u64>, String)> {
-        let layout = state.core.layout.outputs.get(output)?;
+    ) -> Option<WorkspaceLayoutInput> {
+        let layout = self.outputs.get(output)?;
         let workspace = layout.workspaces.get(index)?;
         // Minimized windows stay in the lists (the taskbar restores them by id)
         // but take no part in the layout: they get no rectangle, do not count
         // for the scripted `ctx.windows`, and the remaining windows reflow over
         // their slot.
         let visible = |id: &u64| {
-            return state
-                .core
-                .layout
+            return self
                 .windows
                 .get(id)
                 .is_some_and(|window| return !window.minimized);
@@ -1752,21 +1774,39 @@ impl LayoutManager {
             .copied()
             .filter(visible)
             .collect::<Vec<_>>();
-        let layout_name = workspace.layout.clone();
-        let workspace_id = workspace.id;
-
         let fullscreen = tiled
             .iter()
             .chain(floating.iter())
             .filter_map(|id| {
-                let window = state.core.layout.windows.get(id)?;
+                let window = self.windows.get(id)?;
                 return (window.fullscreen == Some(FullscreenMode::Fullscreen)).then_some(*id);
             })
             .collect::<Vec<_>>();
 
+        return Some(WorkspaceLayoutInput {
+            workspace: LayoutWorkspace {
+                id: workspace.id,
+                index: index + 1,
+            },
+            layout_name: workspace.layout.clone(),
+            tiled,
+            floating,
+            fullscreen,
+        });
+    }
+
+    /// Build the metadata and geometry a scripted layout sees for one call.
+    fn workspace_context(
+        &self,
+        output: &smithay::output::Output,
+        area: Rectangle<i32, Logical>,
+        now: Instant,
+        focused: Option<u64>,
+        input: &WorkspaceLayoutInput,
+    ) -> LayoutContext {
         let mut context_windows = Vec::new();
-        for id in tiled.iter().copied() {
-            let Some(window) = state.core.layout.windows.get(&id) else {
+        for id in input.tiled.iter().copied() {
+            let Some(window) = self.windows.get(&id) else {
                 continue;
             };
             if window.fullscreen == Some(FullscreenMode::Fullscreen) {
@@ -1786,7 +1826,7 @@ impl LayoutManager {
             });
         }
 
-        let context = LayoutContext {
+        return LayoutContext {
             output: LayoutOutput {
                 name: output.name(),
                 width: area.size.w,
@@ -1794,20 +1834,17 @@ impl LayoutManager {
                 scale: output.current_scale().fractional_scale(),
                 work_area: to_layout_rect(area),
             },
-            workspace: LayoutWorkspace {
-                id: workspace_id,
-                index: index + 1,
-            },
+            workspace: input.workspace,
             windows: context_windows,
-            floating: floating
+            floating: input
+                .floating
                 .iter()
                 .copied()
-                .filter(|id| return !fullscreen.contains(id))
+                .filter(|id| return !input.fullscreen.contains(id))
                 .collect(),
-            fullscreen,
+            fullscreen: input.fullscreen.clone(),
             focused,
         };
-        return Some((context, tiled, floating, layout_name));
     }
 
     /// Toggle the focused window between tiled and floating.
@@ -2024,22 +2061,25 @@ impl LayoutManager {
         };
         let now = Instant::now();
         let focused = focused_id(state);
-        let Some((context, _, _, layout_name)) =
-            Self::workspace_context(state, &output, index, area, now, focused)
-        else {
+        let Some(input) = state.core.layout.workspace_layout_input(&output, index) else {
             return;
         };
+        let layout_name = &input.layout_name;
         let Some(programs) = state.core.layout.programs.as_ref() else {
             warn!("layout action {name:?}: no scripted layouts are configured");
             return;
         };
-        if !programs.has(&layout_name) {
+        if !programs.has(layout_name) {
             warn!(
                 "layout action {name:?}: the active workspace uses the built-in {layout_name:?} layout, which has no actions"
             );
             return;
         }
-        let result = programs.invoke_action(&layout_name, name, &context, args);
+        let context = state
+            .core
+            .layout
+            .workspace_context(&output, area, now, focused, &input);
+        let result = programs.invoke_action(layout_name, name, &context, args);
         let mut effects = match result {
             Ok(effects) => effects,
             Err(err) => {
@@ -3783,7 +3823,8 @@ fn sync_space(state: &mut State) {
         let Some(area) = state.core.space.output_geometry(output) else {
             continue;
         };
-        for placed in state.core.layout.windows_on_output(output, area, now) {
+        let view = state.core.layout.view(output, area, now);
+        for placed in state.core.layout.windows_on_output(output, &view, now) {
             let id = placed.managed.id;
             let location = placed.rect.loc;
             if placed.managed.fullscreen == Some(FullscreenMode::Fullscreen) {
@@ -4420,6 +4461,8 @@ fn from_layout_rect(rect: LayoutRect) -> Rectangle<i32, Logical> {
 
 #[cfg(test)]
 mod tests {
+    mod regression;
+
     use super::*;
 
     fn area(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {

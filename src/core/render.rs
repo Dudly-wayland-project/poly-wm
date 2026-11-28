@@ -225,7 +225,7 @@ where
     let mut floating = Vec::new();
     let mut dragging = Vec::new();
     let mut tiled = Vec::new();
-    for placed in core.layout.windows_on_output(output, output_geometry, now) {
+    for placed in core.layout.windows_on_output(output, &view, now) {
         let managed = placed.managed;
         // Workspaces that are off screen (or cards that the current zoom keeps
         // outside the output) cost nothing. During a slide both cards overlap
@@ -376,7 +376,7 @@ where
     }
     // Niri-style drop indicator: the slot the dragged tiled window will land
     // in, drawn above the tiled windows but below the dragged one.
-    push_drag_hint(&mut elements, core, output, output_geometry, scale, now);
+    push_drag_hint(&mut elements, core, output, output_geometry, scale, &view);
     push_closing(
         &mut elements,
         core,
@@ -617,7 +617,7 @@ fn push_drag_hint<R>(
     output: &Output,
     output_geometry: Rectangle<i32, Logical>,
     scale: f64,
-    now: Instant,
+    view: &WorkspaceView,
 ) where
     R: PolyRenderer,
     R::TextureId: Clone + Send + 'static,
@@ -631,7 +631,6 @@ fn push_drag_hint<R>(
         return;
     };
     // `rect` is workspace-local; project it exactly like the windows.
-    let view = core.layout.view(output, output_geometry, now);
     let Some(rect) = view.project(workspace, rect) else {
         return;
     };

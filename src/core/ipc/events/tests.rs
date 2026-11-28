@@ -1,43 +1,12 @@
 //! Snapshot invalidation and event replay against a real headless core.
 
-mod fixture;
-
-use poly_config::{Config, ConfigSource, ModKey};
 use poly_ipc::{EventStreamState, OutputAction};
 use smithay::backend::input::InputTime;
 use smithay::input::pointer::MotionEvent;
-use smithay::reexports::calloop::EventLoop;
-use smithay::reexports::wayland_server::Display;
 use smithay::utils::SERIAL_COUNTER;
 
 use super::*;
-use crate::backend::{Backend, headless::Headless};
-use crate::core::Core;
-
-/// Keep the event loop and display alive for the state's protocol globals.
-pub(in crate::core::ipc) fn headless() -> (EventLoop<'static, State>, Display<State>, State) {
-    let event_loop = EventLoop::try_new().unwrap();
-    let display = Display::new().unwrap();
-    let mut core = Core::new(
-        &event_loop,
-        display.handle(),
-        Config::default(),
-        None,
-        ConfigSource::Default(None),
-        ModKey::Super,
-    )
-    .unwrap();
-    let backend = Backend::Headless(Headless::new(&mut core).unwrap());
-    return (
-        event_loop,
-        display,
-        State {
-            backend,
-            core,
-            capture: crate::core::capture::CaptureState::new(),
-        },
-    );
-}
+use crate::core::test_support::{headless, mapped_window};
 
 fn assert_live(state: &State, replica: &EventStreamState) {
     assert_eq!(replica.workspaces.workspaces, workspaces(state));
@@ -158,7 +127,7 @@ fn floating_cross_output_and_geometry_only_changes_replay_correctly() {
     use smithay::utils::Rectangle;
 
     let (_event_loop, mut display, mut state) = headless();
-    let (_peer, window) = fixture::mapped_window(&mut display, &mut state);
+    let (_peer, window) = mapped_window(&mut display, &mut state);
     let id = state.core.layout.by_window(&window).unwrap().id;
     let second = smithay::output::Output::new(
         "second".to_owned(),
