@@ -85,6 +85,21 @@ struct Args {
     /// never arrived".
     #[arg(long)]
     dump_slot: Option<PathBuf>,
+
+    /// Compare every completed buffer's RGB pixels against the damage-accumulated
+    /// image. Adds CPU readback overhead, so use separately from timing runs.
+    #[arg(long)]
+    verify: bool,
+
+    /// Overwrite and damage the whole buffer before every capture, exercising
+    /// clients that do not preserve their buffer contents.
+    #[arg(long)]
+    damage_whole: bool,
+
+    /// Destroy one submitted frame before the measured captures, checking that
+    /// cancelling an in-flight readback leaves the session usable.
+    #[arg(long)]
+    abort_first: bool,
 }
 
 #[derive(Default)]
@@ -356,6 +371,29 @@ fn write_ppm(path: &PathBuf, accum: &[u8], stride: usize, width: i32, height: i3
     return Ok(());
 }
 
+/// Ignore the unused X byte: only the RGB channels are part of the picture.
+fn verify_pixels(actual: &[u8], expected: &[u8], width: usize) -> Result<()> {
+    if actual.len() != expected.len() || !actual.len().is_multiple_of(4) || width == 0 {
+        bail!("capture verification received incompatible image dimensions");
+    }
+    for (index, (actual, expected)) in actual
+        .chunks_exact(4)
+        .zip(expected.chunks_exact(4))
+        .enumerate()
+    {
+        if actual[..3] != expected[..3] {
+            bail!(
+                "buffer differs from damage-accumulated image at ({}, {}): BGR {:?}, expected {:?}",
+                index % width,
+                index / width,
+                &actual[..3],
+                &expected[..3]
+            );
+        }
+    }
+    return Ok(());
+}
+
 fn percentile(sorted: &[Duration], fraction: f64) -> Duration {
     if sorted.is_empty() {
         return Duration::ZERO;
@@ -468,6 +506,17 @@ fn main() -> Result<()> {
     let buffer_size = stride * height as usize;
     let pool_size = buffer_size * args.buffers;
     let file = shm_file(pool_size)?;
+    // New buffers contain a visible sentinel rather than zeroes, so omitted
+    // pixels cannot accidentally pass verification against a black background.
+    let poison = if args.verify || args.damage_whole {
+        let poison = vec![0xa5; buffer_size];
+        for index in 0..args.buffers {
+            file.write_all_at(&poison, (index * buffer_size) as u64)?;
+        }
+        Some(poison)
+    } else {
+        None
+    };
 
     let pool = shm.create_pool(file.as_fd(), pool_size as i32, &qhandle, ());
     let mut buffers = Vec::with_capacity(args.buffers);
@@ -497,6 +546,21 @@ fn main() -> Result<()> {
     let mut unchanged_frames = 0u64;
     let mut reported_bytes = 0u64;
     let mut transforms: HashMap<String, u64> = HashMap::new();
+    let mut used = vec![false; buffers.len()];
+    let mut raw = if args.verify {
+        vec![0u8; buffer_size]
+    } else {
+        Vec::new()
+    };
+
+    if args.abort_first {
+        let frame = session.create_frame(&qhandle, ());
+        frame.attach_buffer(&buffers[0]);
+        frame.damage_buffer(0, 0, width, height);
+        frame.capture();
+        frame.destroy();
+        queue.roundtrip(&mut state)?;
+    }
 
     let started = Instant::now();
     for frame_index in 0..args.frames {
@@ -504,13 +568,20 @@ fn main() -> Result<()> {
         let buffer = &buffers[slot];
         let buffer_offset = (slot * buffer_size) as u64;
 
+        if args.damage_whole
+            && let Some(poison) = &poison
+        {
+            file.write_all_at(poison, buffer_offset)?;
+        }
         state.reset_frame();
         let frame = session.create_frame(&qhandle, ());
         frame.attach_buffer(buffer);
-        // A client is expected to damage what it wants refreshed; our
-        // compositor decides damage itself, so the whole buffer is the honest
-        // request.
-        frame.damage_buffer(0, 0, width, height);
+        // Damage describes client-side changes since this buffer was captured,
+        // not a request for which parts of the scene to redraw. Untouched reused
+        // buffers need no client damage; new or overwritten buffers need all.
+        if !used[slot] || args.damage_whole {
+            frame.damage_buffer(0, 0, width, height);
+        }
         let start = Instant::now();
         frame.capture();
 
@@ -542,6 +613,12 @@ fn main() -> Result<()> {
             )?;
         }
         reported_bytes += frame_bytes;
+        if args.verify {
+            file.read_exact_at(&mut raw, buffer_offset)?;
+            verify_pixels(&raw, &accum, width as usize)
+                .with_context(|| format!("frame {frame_index}, buffer {slot}"))?;
+        }
+        used[slot] = true;
         if damage.is_empty() {
             unchanged_frames += 1;
         } else {
@@ -586,6 +663,9 @@ fn main() -> Result<()> {
     for (transform, count) in &transforms {
         println!("transform: {transform} ({count} frames)");
     }
+    if args.verify {
+        println!("verified: every completed buffer matches the damage-accumulated image");
+    }
 
     if let Some(path) = &args.ppm {
         write_ppm(path, &accum, stride, width, height)?;
@@ -617,4 +697,25 @@ fn main() -> Result<()> {
     drop(file);
 
     return Ok(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_pixels;
+
+    #[test]
+    fn verification_ignores_only_the_unused_x_channel() {
+        assert!(verify_pixels(&[1, 2, 3, 0], &[1, 2, 3, 255], 1).is_ok());
+        assert!(verify_pixels(&[1, 2, 4, 0], &[1, 2, 3, 0], 1).is_err());
+        assert!(verify_pixels(&[1, 2, 3, 0], &[], 1).is_err());
+    }
+
+    #[test]
+    fn verification_locates_a_missing_pixel_in_a_later_row() {
+        let expected = vec![0; 24];
+        let mut actual = expected.clone();
+        actual[20] = 1;
+        let error = verify_pixels(&actual, &expected, 2).unwrap_err();
+        assert!(error.to_string().contains("(1, 2)"));
+    }
 }

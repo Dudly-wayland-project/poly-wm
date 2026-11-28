@@ -1680,6 +1680,7 @@ pub fn snapshot_window(
 /// (`crate::core::capture`), so a steady stream of frames only repaints, reads
 /// back and copies what actually changed, and does nothing at all while the
 /// screen is idle.
+#[allow(clippy::too_many_arguments)]
 pub fn capture_output(
     core: &mut Core,
     capture: &mut CaptureState,
@@ -1688,6 +1689,7 @@ pub fn capture_output(
     output: &Output,
     draw_cursor: bool,
     buffer: &WlBuffer,
+    client_damage: &[Rectangle<i32, Buffer>],
 ) -> anyhow::Result<CaptureOutcome> {
     let Some(mode) = output.current_mode() else {
         return Err(anyhow::anyhow!(
@@ -1737,7 +1739,13 @@ pub fn capture_output(
             capture
                 .session(key, renderer, size, scale.into())
                 .and_then(|session| {
-                    return session.capture_frame(renderer, &elements, background, buffer);
+                    return session.capture_frame(
+                        renderer,
+                        &elements,
+                        background,
+                        buffer,
+                        client_damage,
+                    );
                 })
         }
     };

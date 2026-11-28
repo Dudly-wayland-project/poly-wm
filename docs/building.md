@@ -290,6 +290,30 @@ A full headless IPC test is described in [AGENTS.md](../AGENTS.md), section 4.
 It starts the headless backend with a private `XDG_RUNTIME_DIR`, waits for
 `poly.*.sock`, and sends a request such as `"Version"`.
 
+To check SHM capture pixels in a private nested session, install Weston (including
+`weston-simple-shm`) and Python 3, then run:
+
+```sh
+cargo build --workspace
+python3 tools/capture-bench/smoke.py
+```
+
+The script starts a headless Weston host and a nested Poly, verifies every frame
+against the damage-accumulated image, and stops its own processes afterwards.
+It covers static scenes, buffer rotation and eviction, client-overwritten
+buffers, cancellation/retry, and animated content. Logs, images and P0 Metrics
+snapshots are retained in the printed artifacts directory. If Weston's GL
+renderer is unavailable, use `--weston-renderer pixman`.
+
+For an existing session, `poly-capture-bench --verify --buffers 3 --frames 120`
+performs the same per-frame RGB check. `--damage-whole` overwrites and fully
+damages each submitted buffer; `--abort-first` cancels a submitted frame before
+starting the measured sequence. Verification adds CPU reads and comparisons;
+run timing benchmarks separately, without `--verify` or `--damage-whole`.
+The smoke test validates capture correctness, not native DRM presentation or
+the amount of GPU work hidden by a deferred readback. Consult the capture and
+presentation counters in `poly msg metrics` to see which paths were exercised.
+
 ## Troubleshooting
 
 - **`pkg-config` cannot find a library.** Install the `-dev`/`-devel` package

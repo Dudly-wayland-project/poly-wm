@@ -22,7 +22,7 @@
 //!   since *that buffer* was last written. shm clients rotate through two or
 //!   three buffers while reading the *whole* buffer every time (`grim`,
 //!   `wf-recorder`, OBS all do), so every buffer has to end up holding the
-//!   complete current picture. `pending` keeps that per-buffer backlog.
+//!   complete current picture. `damage` keeps that per-buffer backlog.
 //!
 //! The backlog cannot be left to the tracker's own age bookkeeping: with
 //! rotating buffers the age per frame is 3, 2, 1, 3, … and
@@ -46,8 +46,9 @@
 //! would cost more than the capture itself. [`ScreencopyTarget`] holds one of
 //! those per output.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
+mod damage;
 mod readback;
 
 use anyhow::Context;
@@ -66,6 +67,7 @@ use smithay::wayland::shm;
 use tracing::trace;
 
 use crate::core::render::OutputElements;
+use damage::BufferDamage;
 
 /// Distinct buffers a session may rotate through before we stop tracking them
 /// individually. Real clients use two or three; a client that keeps allocating
@@ -75,8 +77,7 @@ use crate::core::render::OutputElements;
 /// Forgetting a buffer is expensive: the next frame it is handed to us in has
 /// never been written, so it needs every pixel. That is why the tracked set is
 /// sized for the largest realistic rotation (a client with a deep swapchain)
-/// and why forgetting does not simply drop the knowledge of what changed — see
-/// [`SessionCapture::forget_oldest_buffer`].
+/// and why buffers are forgotten individually rather than clearing the map.
 const MAX_TRACKED_BUFFERS: usize = 12;
 
 /// More damage rectangles than this are read back as one bounding box: the cost
@@ -113,6 +114,9 @@ pub struct CaptureState {
     /// session lets the event loop finish them without knowing which protocol
     /// object produced them.
     pub waiting: HashMap<CaptureKey, WaitingFrame>,
+    /// A one-shot dispatch wakeup while readbacks are pending. Completion still
+    /// runs in the normal post-dispatch capture phase, never inside the timer.
+    pub readback_wakeup: Option<smithay::reexports::calloop::RegistrationToken>,
 }
 
 /// A frame object held until its readback lands.
@@ -171,8 +175,6 @@ impl CaptureState {
             .context("the capture session vanished right after it was created");
     }
 
-    /// The screencopy target for `output`, (re)created when the output changed
-    /// size or scale.
     /// Land a session's deferred readback if its fence has signaled.
     ///
     /// `Ok(None)` means "not yet"; the caller retries on a later iteration.
@@ -185,6 +187,13 @@ impl CaptureState {
             anyhow::bail!("the capture session vanished while its readback was queued");
         };
         return session.finish_deferred(renderer);
+    }
+
+    /// Drop a cancelled frame's GPU copies without marking its buffer current.
+    pub fn cancel_session_readback(&mut self, key: CaptureKey) {
+        if let Some(session) = self.sessions.get_mut(&key) {
+            session.deferred = None;
+        }
     }
 
     /// The screencopy target for `output`, (re)created when the output changed
@@ -285,82 +294,15 @@ impl CaptureOutcome {
     }
 }
 
-/// What the very first frame of a session painted.
-///
-/// A buffer the session never wrote holds no picture at all, so it needs every
-/// pixel. That used to mean a full readback for each new buffer, and clients
-/// that rotate through a deep swapchain rotate through *new* buffers constantly:
-/// every second or third frame paid for a whole output.
-///
-/// The picture to copy out already exists in the session texture, though, and
-/// the texture is never more than one frame behind. So a new buffer only needs
-/// whatever changed since that picture was complete — which, for a session that
-/// started from a full first frame, is exactly "everything drawn since". This
-/// keeps the running damage since the last full paint exactly for that.
-struct SinceFullPaint {
-    /// The damage accumulated since the texture last held a complete picture.
-    damage: Vec<Rectangle<i32, Physical>>,
-    /// Whether a complete picture exists in the texture at all. Before the first
-    /// drawn frame there is none, and a new buffer really does need everything.
-    complete: bool,
-}
-
-impl SinceFullPaint {
-    fn new() -> Self {
-        return Self {
-            damage: Vec::new(),
-            complete: false,
-        };
-    }
-
-    /// Record what one drawn frame repainted.
-    ///
-    /// A frame the tracker reports as full damage means the texture now holds a
-    /// complete picture, which resets the backlog: nothing older than this frame
-    /// is missing from it.
-    fn drew(&mut self, painted: &[Rectangle<i32, Physical>], was_full: bool) {
-        if was_full {
-            self.damage.clear();
-            self.complete = true;
-            return;
-        }
-        if !self.complete {
-            // Part of the texture is still blank, so the backlog has to stay
-            // "everything": a partial paint cannot complete a partial picture.
-            return;
-        }
-        self.damage.extend(painted.iter().copied());
-        coalesce(&mut self.damage);
-    }
-
-    /// What a buffer that has never been written is missing.
-    ///
-    /// `None` means the texture has never held a complete picture, so the caller
-    /// has to fall back to the whole output.
-    fn backlog(&self) -> Option<Vec<Rectangle<i32, Physical>>> {
-        if !self.complete {
-            return None;
-        }
-        return Some(self.damage.clone());
-    }
-}
-
 /// The persistent state of one capture session.
 pub struct SessionCapture {
     size: Size<i32, Physical>,
     scale: Scale<f64>,
     tracker: OutputDamageTracker,
     texture: GlesTexture,
-    /// `wl_buffer` → the damage that piled up since we last wrote it, i.e. the
-    /// part of the picture that buffer is still missing. A buffer that is not in
-    /// here has never been written and needs everything.
-    pending: HashMap<ObjectId, Vec<Rectangle<i32, Physical>>>,
-    /// What changed since the texture last held a complete picture, used for the
-    /// buffers that have never been written.
-    since_full: SinceFullPaint,
-    /// Insertion order of `pending`, so the oldest buffer can be forgotten when
-    /// the map hits [`MAX_TRACKED_BUFFERS`].
-    order: VecDeque<ObjectId>,
+    /// Per-buffer backlogs, advanced on drawing and cleared only on a successful
+    /// write. A deferred or failed write never loses another buffer's damage.
+    damage: BufferDamage<ObjectId>,
     /// A readback whose pixels are queued on the GPU but not yet mapped.
     ///
     /// At most one: a second `capture` cannot arrive while the first frame is
@@ -395,28 +337,9 @@ impl SessionCapture {
             // supported.
             tracker: OutputDamageTracker::new(size, scale, Transform::Normal),
             texture,
-            pending: HashMap::new(),
-            since_full: SinceFullPaint::new(),
-            order: VecDeque::new(),
+            damage: BufferDamage::new(),
             deferred: None,
         });
-    }
-
-    /// Forget the least recently written buffer.
-    ///
-    /// Dropping the whole map (what this used to do) throws away what *every*
-    /// buffer is missing, so the next rotation pays a full readback per buffer.
-    /// Forgetting one at a time keeps the cost to that one buffer, and even that
-    /// buffer is not lost: [`SinceFullPaint`] still knows what a never-written
-    /// buffer needs.
-    fn forget_oldest_buffer(&mut self) {
-        while let Some(oldest) = self.order.pop_front() {
-            if self.pending.remove(&oldest).is_some() {
-                trace!("forgot the oldest capture buffer to keep the map bounded");
-                return;
-            }
-        }
-        return;
     }
 
     /// Draw the current scene and copy the result into `buffer`.
@@ -426,10 +349,10 @@ impl SessionCapture {
         elements: &[OutputElements<GlesRenderer>],
         background: [f32; 4],
         buffer: &WlBuffer,
+        client_damage: &[Rectangle<i32, Buffer>],
     ) -> anyhow::Result<CaptureOutcome> {
         let buffer_size: Size<i32, Buffer> = Size::from((self.size.w, self.size.h));
         let id = buffer.id();
-        let known = self.pending.contains_key(&id);
         // The protocol gives a session one frame at a time, so a deferred
         // readback cannot still be pending here. Landing it now would write into
         // a buffer the client may have reattached; report the previous frame's
@@ -452,60 +375,25 @@ impl SessionCapture {
         // (see the module docs), so no older damage may be replayed. A fresh
         // tracker has no history at all and reports a full first frame, which is
         // what repaints the blank texture.
-        // Whether this frame had to repaint the whole output, known *before*
-        // drawing: the tracker has no history on its first frame and reports the
-        // full output then. Afterwards, `damage: None` means "nothing changed,
-        // nothing was drawn", which is a completely different thing from "the
-        // whole output was drawn" — both would look like an empty list.
-        let traces_everything = !self.since_full.complete;
-        let (fresh, drawn) = {
+        let fresh = {
             let result =
                 self.tracker
                     .render_output(renderer, &mut target, 1, elements, background)?;
-            // The frame's own fence. It signals when the drawing that produced
-            // the picture below has landed on the GPU, which is what a readback
-            // has to wait for — and waiting for it here would stall the event
-            // loop for the duration of the frame.
-            let sync = result.sync.clone();
-            let fresh = match result.damage {
-                // Nothing to draw: the texture already holds the current picture.
-                None => {
-                    if traces_everything {
-                        // A blank texture the tracker considers current cannot
-                        // happen on its first frame, but report everything rather
-                        // than trust a picture that was never painted.
-                        vec![Rectangle::from_size(self.size)]
-                    } else {
-                        Vec::new()
-                    }
-                }
-                Some(damage) => damage.to_vec(),
-            };
-            (fresh, sync)
+            result.damage.cloned().unwrap_or_default()
         };
-        self.since_full.drew(&fresh, traces_everything);
-
-        // What this buffer is missing: its own backlog plus this frame's changes.
-        // A buffer that was never written starts from what the texture has
-        // changed since it last held a complete picture, not from nothing.
-        //
-        // `since_full` was just updated with this frame, so for a new buffer it
-        // already covers the frame; adding `fresh` again would be redundant work
-        // in `coalesce`, not a correctness problem, but it is skipped anyway.
-        let mut needed = match self.pending.get(&id) {
-            Some(pending) => {
-                let mut needed = pending.clone();
-                needed.extend(fresh.iter().copied());
-                needed
-            }
-            None => self
-                .since_full
-                .backlog()
-                // No complete picture exists yet, so the whole output is stale.
-                .unwrap_or_else(|| return vec![Rectangle::from_size(self.size)]),
-        };
-        coalesce(&mut needed);
-        if known && needed.is_empty() {
+        // The texture has advanced even if the copy below fails or is deferred.
+        self.damage.drew(&fresh);
+        let client_damage: Vec<_> = client_damage
+            .iter()
+            .map(|region| {
+                return Rectangle::new(
+                    (region.loc.x, region.loc.y).into(),
+                    (region.size.w, region.size.h).into(),
+                );
+            })
+            .collect();
+        let needed = self.damage.needed(&id, self.size, &client_damage);
+        if needed.is_empty() {
             // Nothing was drawn and the buffer already holds the picture: no
             // readback, no copy. `Ready` without damage says exactly that.
             trace!(?id, "capture frame unchanged");
@@ -518,7 +406,6 @@ impl SessionCapture {
         let plan = plan_readback(&needed, self.size);
         trace!(
             ?id,
-            known,
             fresh = fresh.len(),
             needed = needed.len(),
             fresh_area = fresh.iter().map(|rect| return area(*rect)).sum::<i64>(),
@@ -541,11 +428,10 @@ impl SessionCapture {
         // A session always copies the whole output into a buffer of the same
         // size, so the framebuffer, the buffer and the source origin coincide.
         //
-        // The copy is queued on the GPU and only *tried* here: mapping it waits
-        // for the drawing to land, which is the whole cost of a capture. If the
-        // GPU is not done, the regions are handed back with the frame and the
-        // caller retries on a later iteration.
-        let copied = readback::copy_regions(
+        // The copy is queued on the GPU and only *tried* here: mapping can wait
+        // for the pixel copies to land. If the GPU is not done, the regions are
+        // handed back with the frame and retried on a later iteration.
+        let pending_readback = readback::copy_regions(
             renderer,
             &target,
             Point::from((0, 0)),
@@ -553,12 +439,6 @@ impl SessionCapture {
             buffer_size,
             Fourcc::Xrgb8888,
         )?;
-        let pending_readback = readback::PendingReadback {
-            regions: copied,
-            // The drawing just above produced the picture this readback copies,
-            // so its fence is what the mapping has to wait for.
-            sync: drawn,
-        };
         // The framebuffer borrow ends here; the bookkeeping below mutates the
         // session itself.
         drop(target);
@@ -572,7 +452,7 @@ impl SessionCapture {
         } else {
             trace!(
                 ?id,
-                "capture readback deferred until the frame's fence signals"
+                "capture readback deferred until the copy fence signals"
             );
             self.deferred = Some(DeferredReadback {
                 readback: pending_readback,
@@ -585,27 +465,7 @@ impl SessionCapture {
             return Ok(CaptureOutcome::Deferred);
         }
 
-        // The new backlog: every other buffer is now missing this frame's
-        // changes, and this one is missing nothing.
-        if !known {
-            // A fresh buffer joins the rotation; the map has to stay bounded for
-            // a client that keeps allocating, but forgetting a *single* buffer
-            // keeps the cost to that buffer instead of to all of them.
-            while self.pending.len() >= MAX_TRACKED_BUFFERS {
-                self.forget_oldest_buffer();
-            }
-        }
-        for (other, pending) in self.pending.iter_mut() {
-            if *other == id {
-                continue;
-            }
-            pending.extend(fresh.iter().copied());
-            coalesce(pending);
-        }
-        self.pending.insert(id.clone(), Vec::new());
-        // Track insertion order, so the oldest buffer is the one forgotten.
-        self.order.retain(|other| return *other != id);
-        self.order.push_back(id);
+        self.damage.copied(id);
 
         return Ok(match plan {
             ReadbackPlan::Full => CaptureOutcome::Full(buffer_size),
@@ -636,6 +496,7 @@ impl SessionCapture {
             buffer_size,
             smithay::reexports::wayland_server::protocol::wl_shm::Format::Xrgb8888,
         )?;
+        self.damage.copied(deferred.buffer.id());
         return Ok(Some(deferred.outcome));
     }
 }
@@ -1104,73 +965,5 @@ mod tests {
         let mut small = vec![rect(1, 2, 3, 4)];
         coalesce(&mut small);
         assert_eq!(small, vec![rect(1, 2, 3, 4)]);
-    }
-
-    #[test]
-    fn the_first_frame_of_a_session_cannot_reuse_the_texture() {
-        // Before anything was drawn there is no picture, so a new buffer needs
-        // the whole output rather than "nothing changed since the last paint".
-        let since = SinceFullPaint::new();
-        assert_eq!(since.backlog(), None);
-    }
-
-    #[test]
-    fn a_full_paint_makes_the_texture_complete() {
-        let mut since = SinceFullPaint::new();
-        since.drew(&[rect(0, 0, 10, 10)], true);
-        assert!(since.complete);
-        // The backlog of a never-written buffer is "nothing changed since the
-        // full paint", not "everything".
-        assert_eq!(since.backlog(), Some(Vec::new()));
-    }
-
-    #[test]
-    fn later_damage_becomes_the_backlog_of_a_new_buffer() {
-        let mut since = SinceFullPaint::new();
-        since.drew(&[rect(0, 0, 10, 10)], true);
-        since.drew(&[rect(20, 20, 5, 5)], false);
-        // A buffer the session never wrote is missing exactly what changed after
-        // the last complete picture. This is what keeps a rotating client from
-        // paying a full output readback every second or third frame.
-        assert_eq!(since.backlog(), Some(vec![rect(20, 20, 5, 5)]));
-    }
-
-    #[test]
-    fn a_second_full_paint_clears_the_backlog() {
-        let mut since = SinceFullPaint::new();
-        since.drew(&[], true);
-        since.drew(&[rect(1, 1, 2, 2)], false);
-        since.drew(&[rect(0, 0, 100, 100)], true);
-        assert!(since.complete);
-        assert_eq!(since.backlog(), Some(Vec::new()));
-    }
-
-    #[test]
-    fn a_partial_paint_cannot_complete_a_partial_texture() {
-        // The tracker's very first frame must be full damage; if a partial one
-        // ever arrives, the texture is still partly blank and the backlog has to
-        // stay "everything" rather than claim a complete picture.
-        let mut since = SinceFullPaint::new();
-        since.drew(&[rect(0, 0, 10, 10)], false);
-        assert!(!since.complete);
-        assert_eq!(since.backlog(), None);
-    }
-
-    #[test]
-    fn a_buffer_the_session_never_wrote_is_still_missing_what_changed() {
-        // End-to-end shape of the fix: a rotating client alternates buffers, and
-        // the second buffer of the rotation must not read back the whole output
-        // when only a small rectangle changed.
-        let size = size(1000, 1000);
-        let mut since = SinceFullPaint::new();
-        since.drew(&[Rectangle::from_size(size)], true);
-        since.drew(&[rect(10, 10, 20, 20)], false);
-        let needed = since
-            .backlog()
-            .unwrap_or_else(|| return vec![Rectangle::from_size(size)]);
-        assert_eq!(
-            plan_readback(&needed, size),
-            ReadbackPlan::Regions(vec![buffer_rect(10, 10, 20, 20)])
-        );
     }
 }

@@ -23,6 +23,7 @@
 //! toplevel source manager and refuse to run.
 
 use smithay::output::Output;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::utils::{Buffer, Point, Rectangle, Scale, Size, Transform};
@@ -95,6 +96,7 @@ impl ImageCopyCaptureHandler for State {
         };
         let draw_cursor = session.draw_cursor();
         let buffer = frame.buffer();
+        let client_damage = frame.damage();
         // The renderer belongs to the backend, this state to the core; splitting
         // the borrow is what lets the element list be built while rendering and
         // the session state be updated in the same call
@@ -114,6 +116,7 @@ impl ImageCopyCaptureHandler for State {
                     &output,
                     draw_cursor,
                     &buffer,
+                    &client_damage,
                 );
             })
             .unwrap_or_else(|| {
@@ -160,10 +163,18 @@ impl ImageCopyCaptureHandler for State {
     }
 
     fn frame_aborted(&mut self, frame: FrameRef) {
-        // Nothing is queued for a frame: it is either rendered inside `frame`
-        // or already dead. A frame object that is destroyed before `capture`
-        // simply never reaches us.
-        let _ = frame;
+        // A client may destroy a frame while the GPU readback is still queued.
+        // Release it without writing into SHM the client may now reuse, and let
+        // the session accept its next frame without losing any damage history.
+        let key = self
+            .capture
+            .waiting
+            .iter()
+            .find_map(|(key, waiting)| return (waiting.frame == frame).then_some(*key));
+        if let Some(key) = key {
+            self.capture.cancel_session_readback(key);
+            self.capture.waiting.remove(&key);
+        }
     }
 
     /// What a client has to allocate to receive the pointer sprite.
@@ -394,14 +405,49 @@ pub(crate) fn refresh_sessions(state: &mut State) {
             if let Some(waiting) = state.capture.waiting.remove(&key) {
                 waiting.frame.fail(CaptureFailureReason::Unknown);
             }
+            state.capture.cancel_session_readback(key);
         }
         state.core.image_copy_sessions.remove(index);
         info!("stopped a capture session for {name}");
     }
+    update_readback_wakeup(state);
 }
 
-/// Where the pointer hotspot sits on `output`, in buffer pixels.
-///
+/// Wake an otherwise idle event loop to poll unfinished GPU copies. This is a
+/// single one-shot source only while a readback is outstanding; drawing, IPC and
+/// capture completion retain their existing post-dispatch ordering.
+fn update_readback_wakeup(state: &mut State) {
+    if state.capture.waiting.is_empty() {
+        if let Some(token) = state.capture.readback_wakeup.take() {
+            state.core.event_loop_handle.remove(token);
+        }
+        return;
+    }
+    if state.capture.readback_wakeup.is_some() {
+        return;
+    }
+    let timer = Timer::from_duration(std::time::Duration::from_millis(1));
+    match state
+        .core
+        .event_loop_handle
+        .insert_source(timer, |_, _, state| {
+            state.capture.readback_wakeup = None;
+            return TimeoutAction::Drop;
+        }) {
+        Ok(token) => state.capture.readback_wakeup = Some(token),
+        Err(err) => {
+            // Without a wakeup an idle session leaves capture completion tied
+            // to unrelated events. Fail outstanding frames instead.
+            warn!(%err, "could not schedule capture readback completion");
+            let waiting = std::mem::take(&mut state.capture.waiting);
+            for (key, waiting) in waiting {
+                state.capture.cancel_session_readback(key);
+                waiting.frame.fail(CaptureFailureReason::Unknown);
+            }
+        }
+    }
+}
+
 /// Land every capture frame whose readback the GPU finished.
 ///
 /// A frame that is not ready stays in [`CaptureState::waiting`] and is retried on
@@ -457,6 +503,7 @@ fn finish_deferred_frames(state: &mut State) {
             }
             Err(err) => {
                 warn!("error landing a capture frame on {}: {err}", output.name());
+                state.capture.cancel_session_readback(key);
                 if let Some(waiting) = state.capture.waiting.remove(&key) {
                     waiting.frame.fail(CaptureFailureReason::Unknown);
                 }

@@ -232,6 +232,17 @@ the compositor keeps an offscreen copy of the output and only reads back the
 regions that changed since *that buffer* was last written, so a steady recording
 of a mostly static desktop costs almost nothing.
 
+Each new or forgotten shm buffer is initialized with a complete picture before
+incremental copies are used. Client-reported buffer damage is also repaired,
+even when the scene is unchanged. Damage history advances when the scene is
+drawn and is cleared for a buffer only after a successful copy, so delayed or
+cancelled captures do not lose changes needed by other buffers in the rotation.
+
+When EGL fences are supported, a fence after all pixel copies lets the event
+loop defer mapping until those copies finish. The drawing fence alone is too
+early to establish readback completion. Drivers without usable EGL fences fall
+back to synchronous mapping; DMA-BUF capture does not use this shm readback path.
+
 The pointer is included when the client asks for it (`draw_cursor`). A captured
 frame uses the same background colour the output shows, so a screenshot of a
 fullscreen window has the black backdrop in it rather than the wallpaper.

@@ -16,14 +16,18 @@
 //! protocol measures `ready` against the previous one and says nothing about how
 //! soon it has to follow a `capture`.
 //!
-//! Nothing here is a fence of its own. The frame's [`SyncPoint`] is the one the
-//! renderer already returns for the frame it just drew, so a readback that is
-//! not reached is exactly a frame whose drawing has not landed yet.
+//! The readback fence is inserted *after* every `glReadPixels`, then flushed
+//! with a zero-timeout EGL client wait. The drawing fence precedes those copies
+//! and cannot establish that mapping their pixel pack buffers will not wait.
+//! Drivers without usable EGL fences keep the synchronous mapping fallback.
+
+use std::time::Duration;
 
 use anyhow::Context as _;
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::egl::fence::EGLFence;
 use smithay::backend::renderer::ExportMem;
-use smithay::backend::renderer::gles::{GlesMapping, GlesRenderer, GlesTarget};
+use smithay::backend::renderer::gles::{Capability, GlesMapping, GlesRenderer, GlesTarget};
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::utils::{Buffer, Rectangle};
 
@@ -41,21 +45,21 @@ pub struct ReadbackRegion {
 /// One frame's worth of copied-out regions, waiting to be written to shm.
 pub struct PendingReadback {
     /// What was copied out, in the order the regions were requested.
-    pub regions: Vec<ReadbackRegion>,
-    /// The frame this readback belongs to.
+    regions: Vec<ReadbackRegion>,
+    /// Completion of all pixel copies, not just the preceding scene drawing.
     ///
-    /// The copy is only valid once the drawing that produced it has finished,
-    /// which is what this sync point reports.
-    pub sync: SyncPoint,
+    /// `None` selects synchronous mapping when EGL fencing is unavailable.
+    sync: Option<SyncPoint>,
 }
 
 impl PendingReadback {
-    /// Whether the GPU is done with the copies.
+    /// Whether to map now: the copies completed, or fencing is unavailable and
+    /// mapping must perform the synchronous fallback.
     ///
     /// `false` means "try again next iteration"; the regions stay queued and the
     /// client's buffer is untouched, so nothing is lost by waiting.
     pub fn is_ready(&self) -> bool {
-        return self.sync.is_reached();
+        return self.sync.as_ref().is_none_or(SyncPoint::is_reached);
     }
 }
 
@@ -71,7 +75,7 @@ pub fn copy_regions(
     regions: &[Rectangle<i32, Buffer>],
     frame: smithay::utils::Size<i32, Buffer>,
     format: Fourcc,
-) -> anyhow::Result<Vec<ReadbackRegion>> {
+) -> anyhow::Result<PendingReadback> {
     let mut copied = Vec::with_capacity(regions.len());
     for region in regions {
         let src = super::source_rect(*region, origin);
@@ -88,13 +92,38 @@ pub fn copy_regions(
             mapping,
         });
     }
-    return Ok(copied);
+    // `copy_framebuffer` leaves this renderer's context current. Use its safe
+    // context wrapper anyway, so fence creation and the zero-timeout flush are
+    // explicitly tied to the same context as every preceding pixel copy.
+    let sync = if renderer.capabilities().contains(&Capability::ExportFence) {
+        let display = renderer.egl_context().display().clone();
+        renderer
+            .with_context(|_| {
+                let fence = EGLFence::create(&display)?;
+                // EGL_SYNC_FLUSH_COMMANDS_BIT submits the command stream without
+                // waiting for completion: the timeout is zero. Later polls never
+                // flush or block the event loop.
+                fence.client_wait(Some(Duration::ZERO), true)?;
+                return Ok::<_, smithay::backend::egl::Error>(SyncPoint::from(fence));
+            })?
+            .map(Some)
+            .unwrap_or_else(|err| {
+                tracing::debug!(%err, "capture readback fence unavailable; mapping synchronously");
+                return None;
+            })
+    } else {
+        None
+    };
+    return Ok(PendingReadback {
+        regions: copied,
+        sync,
+    });
 }
 
 /// Write copied-out regions into the client's shm buffer.
 ///
-/// This is the part that has to wait for the GPU, so it is only called once
-/// [`PendingReadback::is_ready`] says the copies landed.
+/// Called once [`PendingReadback::is_ready`] permits mapping. Supported EGL
+/// fences avoid a GPU wait here; the unfenced fallback may map synchronously.
 pub fn write_regions(
     renderer: &mut GlesRenderer,
     readback: PendingReadback,
@@ -156,7 +185,56 @@ pub fn write_regions(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use smithay::backend::renderer::sync::{Fence, Interrupted, SyncPoint};
     use smithay::utils::{Point, Size};
+
+    use super::PendingReadback;
+
+    #[derive(Debug)]
+    struct CopyFence(Arc<AtomicBool>);
+
+    impl Fence for CopyFence {
+        fn is_signaled(&self) -> bool {
+            return self.0.load(Ordering::SeqCst);
+        }
+
+        fn wait(&self) -> Result<(), Interrupted> {
+            panic!("readback readiness must poll, never wait");
+        }
+
+        fn is_exportable(&self) -> bool {
+            return false;
+        }
+
+        fn export(&self) -> Option<std::os::fd::OwnedFd> {
+            return None;
+        }
+    }
+
+    #[test]
+    fn readback_stays_pending_until_its_copy_fence_signals() {
+        let done = Arc::new(AtomicBool::new(false));
+        let readback = PendingReadback {
+            regions: Vec::new(),
+            sync: Some(SyncPoint::from(CopyFence(done.clone()))),
+        };
+        assert!(!readback.is_ready());
+        assert!(!readback.is_ready());
+        done.store(true, Ordering::SeqCst);
+        assert!(readback.is_ready());
+    }
+
+    #[test]
+    fn drivers_without_fences_select_synchronous_mapping() {
+        let readback = PendingReadback {
+            regions: Vec::new(),
+            sync: None,
+        };
+        assert!(readback.is_ready());
+    }
 
     /// The bounds check [`copy_regions`] performs, isolated so it can be tested
     /// without a GL context: a region that lies outside the framebuffer must be
