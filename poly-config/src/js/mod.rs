@@ -184,7 +184,9 @@ fn load_inner(path: &Path, builder: &Rc<Builder>, errors: &mut Errors) -> Result
         }
     };
 
-    builder.budget.arm(LOAD_BUDGET);
+    // Keep the load deadline through definition parsing and setup: reading a
+    // property or enumerating a Proxy can run JavaScript just like eval().
+    let _load_budget = builder.budget.enter(LOAD_BUDGET);
     let outcome = context.with(|ctx| -> Result<(), String> {
         builder::install(&ctx, builder).map_err(|err| return format_error(&ctx, &err))?;
         let value = run_root(&ctx, builder, &canonical)
@@ -197,7 +199,6 @@ fn load_inner(path: &Path, builder: &Rc<Builder>, errors: &mut Errors) -> Result
         }
         return Ok(());
     });
-    builder.budget.disarm();
 
     // Persistent handles must be dropped before the runtime; taking them here
     // also guarantees a failed load does not leave them in the builder.
@@ -216,6 +217,10 @@ fn load_inner(path: &Path, builder: &Rc<Builder>, errors: &mut Errors) -> Result
         &mut config,
         errors,
     );
+    if builder.budget.expired() {
+        errors.file("the script ran too long (infinite loop?)");
+        return Err(());
+    }
     // The runtime is kept alive by the context, which `build` moved into the
     // programs when there are layouts; otherwise both are dropped here.
     drop(runtime);
@@ -368,8 +373,13 @@ fn exception_text(value: &JsValue<'_>) -> String {
 
 /// The error text of a failed evaluation, with the budget taking precedence.
 fn eval_error(ctx: &Ctx<'_>, builder: &Builder, err: &rquickjs::Error) -> String {
+    if builder.budget.expired() {
+        ctx.catch();
+        return "the script ran too long (infinite loop?)".to_owned();
+    }
     let message = format_error(ctx, err);
     if builder.budget.expired() {
+        ctx.catch();
         return "the script ran too long (infinite loop?)".to_owned();
     }
     return message;

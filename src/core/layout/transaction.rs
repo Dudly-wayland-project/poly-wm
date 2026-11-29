@@ -106,6 +106,16 @@ impl Drop for Transaction {
 }
 
 impl TransactionWatcher {
+    /// Join an unfinished reflow without restarting its deadline. A completed
+    /// transaction must never be reopened: its blockers may already be gone.
+    pub fn join(&self) -> Option<Transaction> {
+        let inner = self.inner.upgrade()?;
+        if inner.completed.load(Ordering::Relaxed) {
+            return None;
+        }
+        return Some(Transaction { inner });
+    }
+
     /// Whether the watched transaction completed. A dropped transaction counts
     /// as completed, which is the common case: no one holds it anymore.
     pub fn is_completed(&self) -> bool {
@@ -128,3 +138,6 @@ impl Blocker for TransactionBlocker {
         return BlockerState::Pending;
     }
 }
+
+#[cfg(test)]
+mod tests;

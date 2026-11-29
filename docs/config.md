@@ -108,10 +108,14 @@ Inside layout functions, `ctx` additionally exposes `ctx.gap`, `ctx.state` and
 `ctx.relayout()`; see [layouts](#layouts).
 
 An accidental infinite loop cannot hang the compositor: evaluating the
-configuration (the root file and every include) has a budget of one second, each
-layout call has ten milliseconds, and the runtime is limited to 64 MiB of memory
-and a 1 MiB stack. Exceeding a budget rejects the configuration, or makes that
-one layout call fall back to the built-in column layout.
+configuration (the root file, every include, layout definition validation and
+setup) shares a budget of one second. Each layout call has ten milliseconds,
+covering context construction, execution, result accessors and exception
+formatting. Getters and Proxy traps are subject to the same deadline. A setup
+call uses the earlier of its own deadline and the remaining load deadline. The
+runtime is limited to 64 MiB of memory and a 1 MiB stack. Exceeding a budget
+rejects the configuration or fails that layout call; a failed arrangement uses
+the built-in column fallback.
 
 ## Configuration keys and their helpers
 
@@ -927,7 +931,8 @@ Layouts are per workspace. `set-layout` and `cycle-layout` change the active
 workspace of the focused output. A layout function:
 
 - runs on the compositor thread, so it must not block or start threads;
-- has a budget of ten milliseconds per call;
+- has one budget of ten milliseconds for the complete call, including context
+  construction, result getters and exception formatting;
 - must return an object keyed by window id, with `{ x, y, w, h }` values;
 - must return positive widths and heights.
 

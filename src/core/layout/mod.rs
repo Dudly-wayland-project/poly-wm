@@ -619,8 +619,7 @@ struct PendingLayout {
     clients: Vec<Client>,
 }
 
-/// A superseded layout transaction whose blocked clients still have to be
-/// notified once it finishes.
+/// A retired layout transaction whose blocked clients still need notification.
 struct ReleasedTransaction {
     watcher: TransactionWatcher,
     clients: Vec<Client>,
@@ -660,8 +659,8 @@ pub struct LayoutManager {
     default_layout: String,
     animations: Animations,
     pending: Option<PendingLayout>,
-    /// Superseded transactions whose blocked clients still need a
-    /// `blocker_cleared` notification once they finish.
+    /// Retired transactions whose blocked clients still need a
+    /// `blocker_cleared` notification.
     released: Vec<ReleasedTransaction>,
     animation_timer: Option<smithay::reexports::calloop::RegistrationToken>,
     /// Whether the previous tick was still driving at least one animation.
@@ -1573,7 +1572,6 @@ impl LayoutManager {
             }
         }
 
-        supersede_pending(state);
         apply_desired(state, desired, now);
         sync_space(state);
     }
@@ -3626,13 +3624,10 @@ fn ensure_animation_timer(state: &mut State) {
     }
 }
 
-/// Drop the in-flight layout transaction and remember its clients: their
-/// surfaces may have blocked a commit that must be released once the
-/// transaction is gone.
-fn supersede_pending(state: &mut State) {
+/// Retire a finished transaction before replacing its layout. Its clients may
+/// still have commits queued behind released blockers until they are notified.
+fn retire_pending(state: &mut State) {
     if let Some(pending) = state.core.layout.pending.take() {
-        // Dropping the per-window transaction references completes the old
-        // transaction; its watcher then reports the release.
         for window in state.core.layout.windows.values_mut() {
             window.pending = None;
         }
@@ -3645,8 +3640,8 @@ fn supersede_pending(state: &mut State) {
 
 /// Notify clients of transactions that have finished since the last iteration.
 ///
-/// A transaction can be superseded by a newer reflow before it completes. The
-/// blocked commit must still be released, otherwise the window stays frozen.
+/// A completed transaction can be retired by another reflow before the tick
+/// consumes it. Its blocked commits must still receive their notification.
 fn notify_released_transactions(state: &mut State) {
     let mut index = 0;
     while index < state.core.layout.released.len() {
@@ -3674,10 +3669,28 @@ fn notify_blockers_cleared(state: &mut State, clients: &[Client]) {
 }
 
 fn apply_desired(state: &mut State, desired: HashMap<u64, Rectangle<i32, Logical>>, now: Instant) {
-    let transaction = Transaction::new();
+    // Keep unanswered serials and already-blocked peers in the same cohort.
+    // Repeated arrangements, including ones that send no configure at all,
+    // must not release them or restart their original 300 ms deadline.
+    let transaction = state
+        .core
+        .layout
+        .pending
+        .as_ref()
+        .and_then(|pending| return pending.watcher.join());
+    let continuing = transaction.is_some();
+    if !continuing {
+        retire_pending(state);
+    }
+    let transaction = transaction.unwrap_or_default();
     let mut targets = HashMap::new();
-    let mut clients = Vec::new();
-    let mut has_pending = false;
+    let mut clients = state
+        .core
+        .layout
+        .pending
+        .take()
+        .map(|pending| return pending.clients)
+        .unwrap_or_default();
     let general_no_csd = state.core.config.general.prefer_no_csd;
     let focus_root = state.core.last_window_focus.clone();
     let event_loop_handle = state.core.event_loop_handle.clone();
@@ -3753,14 +3766,23 @@ fn apply_desired(state: &mut State, desired: HashMap<u64, Rectangle<i32, Logical
                     transaction: transaction.clone(),
                 });
             }
-            has_pending = true;
         }
         targets.insert(id, rect);
     }
 
-    if has_pending {
+    // A removed/minimized window, drag or interactive resize no longer takes
+    // part in this layout. Removing it must not keep the remaining peers stuck.
+    for (id, managed) in &mut state.core.layout.windows {
+        if !targets.contains_key(id) {
+            managed.pending = None;
+        }
+    }
+
+    if continuing || !transaction.is_last() {
         let watcher = transaction.watcher();
-        transaction.register_deadline_timer(&event_loop_handle);
+        if !continuing {
+            transaction.register_deadline_timer(&event_loop_handle);
+        }
         state.core.layout.pending = Some(PendingLayout {
             targets,
             watcher,

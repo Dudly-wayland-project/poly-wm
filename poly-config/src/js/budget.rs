@@ -5,9 +5,9 @@
 //! accidental infinite loop in a configuration or layout is stopped without
 //! hanging the compositor (`AGENTS.md` §2.7).
 //!
-//! The budget is armed before every evaluation and disarmed afterwards, so the
-//! same handler can serve the configuration load, each `arrange` call and each
-//! layout action.
+//! A guard covers every operation that can invoke JavaScript, including object
+//! accessors and exception formatting. Nested calls can shorten the deadline,
+//! but cannot extend the enclosing configuration load's budget.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +29,20 @@ pub(crate) struct Budget {
     deadline: AtomicU64,
 }
 
+/// Restore the enclosing deadline when a script boundary exits, including on
+/// early error returns. The compositor uses guards in lexical, nested scopes.
+#[must_use]
+pub(crate) struct BudgetGuard<'a> {
+    budget: &'a Budget,
+    previous: u64,
+}
+
+impl Drop for BudgetGuard<'_> {
+    fn drop(&mut self) {
+        self.budget.deadline.store(self.previous, Ordering::Relaxed);
+    }
+}
+
 impl Budget {
     /// A budget that starts disarmed.
     pub fn new() -> Self {
@@ -38,16 +52,21 @@ impl Budget {
         };
     }
 
-    /// Start a new window of `limit` from now.
-    pub fn arm(&self, limit: Duration) {
+    /// Enforce `limit` from now, or the enclosing deadline if it comes first.
+    pub fn enter(&self, limit: Duration) -> BudgetGuard<'_> {
         let now = self.now_nanos();
-        let deadline = now.saturating_add(limit.as_nanos().min(u128::from(u64::MAX - 1)) as u64);
-        self.deadline.store(deadline, Ordering::Relaxed);
-    }
-
-    /// Stop enforcing a deadline.
-    pub fn disarm(&self) {
-        self.deadline.store(DISARMED, Ordering::Relaxed);
+        let deadline = now
+            .saturating_add(limit.as_nanos().min(u128::from(DISARMED - 1)) as u64)
+            .min(DISARMED - 1);
+        // Only the compositor thread mutates deadlines. The interrupt handler
+        // reads this scalar without publishing any other memory through it.
+        let previous = self.deadline.load(Ordering::Relaxed);
+        self.deadline
+            .store(deadline.min(previous), Ordering::Relaxed);
+        return BudgetGuard {
+            budget: self,
+            previous,
+        };
     }
 
     /// Whether the armed window has run out.
@@ -85,15 +104,16 @@ mod tests {
     fn a_disarmed_budget_never_expires() {
         let budget = Budget::new();
         assert!(!budget.expired());
-        budget.arm(Duration::from_secs(60));
-        budget.disarm();
+        let guard = budget.enter(Duration::ZERO);
+        assert!(budget.expired());
+        drop(guard);
         assert!(!budget.expired());
     }
 
     #[test]
     fn an_armed_budget_expires_after_its_window() {
         let budget = Budget::new();
-        budget.arm(Duration::ZERO);
+        let _guard = budget.enter(Duration::ZERO);
         assert!(budget.expired());
     }
 
@@ -102,7 +122,32 @@ mod tests {
         let budget = Arc::new(Budget::new());
         let mut handler = budget.handler();
         assert!(!handler());
-        budget.arm(Duration::ZERO);
+        let _guard = budget.enter(Duration::ZERO);
         assert!(handler());
+    }
+
+    #[test]
+    fn a_nested_budget_cannot_extend_or_disarm_its_parent() {
+        let budget = Budget::new();
+        let _outer = budget.enter(Duration::ZERO);
+        {
+            let _inner = budget.enter(Duration::from_secs(60));
+            assert!(budget.expired());
+        }
+        assert!(budget.expired());
+    }
+
+    #[test]
+    fn a_shorter_nested_budget_restores_the_parent_on_error() {
+        let budget = Budget::new();
+        let _outer = budget.enter(Duration::from_secs(60));
+        let deadline = budget.deadline.load(Ordering::Relaxed);
+        let fail = || -> Result<(), ()> {
+            let _inner = budget.enter(Duration::ZERO);
+            assert!(budget.expired());
+            return Err(());
+        };
+        assert!(fail().is_err());
+        assert_eq!(budget.deadline.load(Ordering::Relaxed), deadline);
     }
 }

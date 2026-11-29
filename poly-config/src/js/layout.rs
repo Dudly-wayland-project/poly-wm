@@ -310,16 +310,23 @@ impl LayoutPrograms {
         let options = self.options_for(&context.output.name);
 
         return self.context.with(|ctx| {
-            let context_object = self.build_context(&ctx, program, context, options.as_ref())?;
-            let arrange = program.arrange.clone().restore(&ctx).map_err(|err| {
-                return LayoutError {
-                    message: format!("cannot restore layout {name:?}: {err}"),
-                };
-            })?;
-            let value = self.with_budget(&ctx, || {
-                return arrange.call::<_, JsValue>((context_object,));
-            })?;
-            return parse_result(&ctx, value);
+            return with_budget(&self.budget, &ctx, || {
+                let context_object =
+                    self.build_context(&ctx, program, context, options.as_ref())?;
+                let arrange = program.arrange.clone().restore(&ctx).map_err(|err| {
+                    return LayoutError {
+                        message: format!("cannot restore layout {name:?}: {err}"),
+                    };
+                })?;
+                let value = arrange
+                    .call::<_, JsValue>((context_object,))
+                    .map_err(|err| {
+                        return LayoutError {
+                            message: super::format_error(&ctx, &err),
+                        };
+                    })?;
+                return parse_result(&ctx, value);
+            });
         });
     }
 
@@ -353,23 +360,30 @@ impl LayoutPrograms {
         let options = self.options_for(&context.output.name);
 
         return self.context.with(|ctx| {
-            let context_object = self.build_context(&ctx, program, context, options.as_ref())?;
-            let args_array =
-                Array::new(ctx.clone()).map_err(|err| return context_error(&ctx, &err))?;
-            for (index, arg) in args.iter().enumerate() {
-                args_array
-                    .set(index, arg.as_str())
-                    .map_err(|err| return context_error(&ctx, &err))?;
-            }
-            let function = function.clone().restore(&ctx).map_err(|err| {
-                return LayoutError {
-                    message: format!("cannot restore action {action:?}: {err}"),
-                };
-            })?;
-            let value = self.with_budget(&ctx, || {
-                return function.call::<_, JsValue>((context_object, args_array));
-            })?;
-            return parse_effects(&ctx, value);
+            return with_budget(&self.budget, &ctx, || {
+                let context_object =
+                    self.build_context(&ctx, program, context, options.as_ref())?;
+                let args_array =
+                    Array::new(ctx.clone()).map_err(|err| return context_error(&ctx, &err))?;
+                for (index, arg) in args.iter().enumerate() {
+                    args_array
+                        .set(index, arg.as_str())
+                        .map_err(|err| return context_error(&ctx, &err))?;
+                }
+                let function = function.clone().restore(&ctx).map_err(|err| {
+                    return LayoutError {
+                        message: format!("cannot restore action {action:?}: {err}"),
+                    };
+                })?;
+                let value = function
+                    .call::<_, JsValue>((context_object, args_array))
+                    .map_err(|err| {
+                        return LayoutError {
+                            message: super::format_error(&ctx, &err),
+                        };
+                    })?;
+                return parse_effects(&ctx, value);
+            });
         });
     }
 
@@ -392,26 +406,35 @@ impl LayoutPrograms {
         let options = self.options_for(&context.output.name);
 
         return self.context.with(|ctx| {
-            let context_object = self.build_context(&ctx, program, context, options.as_ref())?;
-            let window_object = build_window(&ctx, window)?;
-            let function = function.clone().restore(&ctx).map_err(|err| {
-                return LayoutError {
-                    message: format!("cannot restore the insert hook of {layout:?}: {err}"),
+            return with_budget(&self.budget, &ctx, || {
+                let context_object =
+                    self.build_context(&ctx, program, context, options.as_ref())?;
+                let window_object = build_window(&ctx, window)?;
+                let function = function.clone().restore(&ctx).map_err(|err| {
+                    return LayoutError {
+                        message: format!("cannot restore the insert hook of {layout:?}: {err}"),
+                    };
+                })?;
+                let value = function
+                    .call::<_, JsValue>((context_object, window_object))
+                    .map_err(|err| {
+                        return LayoutError {
+                            message: super::format_error(&ctx, &err),
+                        };
+                    })?;
+                if value.is_null() || value.is_undefined() {
+                    return Ok(None);
+                }
+                let kind = value.type_name();
+                return match value.as_number() {
+                    Some(index) if index.fract() == 0.0 && index >= 1.0 => {
+                        Ok(Some(index as usize - 1))
+                    }
+                    _ => Err(LayoutError {
+                        message: format!("insert() must return a position from 1, got {kind}"),
+                    }),
                 };
-            })?;
-            let value = self.with_budget(&ctx, || {
-                return function.call::<_, JsValue>((context_object, window_object));
-            })?;
-            if value.is_null() || value.is_undefined() {
-                return Ok(None);
-            }
-            let kind = value.type_name();
-            return match value.as_number() {
-                Some(index) if index.fract() == 0.0 && index >= 1.0 => Ok(Some(index as usize - 1)),
-                _ => Err(LayoutError {
-                    message: format!("insert() must return a position from 1, got {kind}"),
-                }),
-            };
+            });
         });
     }
 
@@ -420,27 +443,6 @@ impl LayoutPrograms {
             .programs
             .iter()
             .find(|program| return program.name == name);
-    }
-
-    /// Run one JavaScript call with the `arrange` budget.
-    fn with_budget<T>(
-        &self,
-        ctx: &Ctx<'_>,
-        call: impl FnOnce() -> rquickjs::Result<T>,
-    ) -> Result<T, LayoutError> {
-        self.budget.arm(ARRANGE_BUDGET);
-        let result = call();
-        let expired = self.budget.expired();
-        self.budget.disarm();
-        return match result {
-            Ok(value) => Ok(value),
-            Err(_err) if expired => Err(LayoutError {
-                message: "the layout ran too long (infinite loop?)".to_owned(),
-            }),
-            Err(err) => Err(LayoutError {
-                message: super::format_error(ctx, &err),
-            }),
-        };
     }
 
     /// Build the `ctx` object one layout call receives.
@@ -541,6 +543,26 @@ impl LayoutPrograms {
     }
 }
 
+/// Cover context construction, the call, result accessors and error formatting
+/// with one deadline. Even a successful result must not hide an interrupt.
+fn with_budget<T>(
+    budget: &Budget,
+    ctx: &Ctx<'_>,
+    call: impl FnOnce() -> Result<T, LayoutError>,
+) -> Result<T, LayoutError> {
+    let _guard = budget.enter(ARRANGE_BUDGET);
+    let result = call();
+    if budget.expired() {
+        // Discard any interrupt exception without inspecting script-controlled
+        // fields, so the next call starts with a clean exception state.
+        ctx.catch();
+        return Err(LayoutError {
+            message: "the layout ran too long (infinite loop?)".to_owned(),
+        });
+    }
+    return result;
+}
+
 /// The layout-wide environment shared by every `layout()` definition in one
 /// configuration.
 ///
@@ -634,22 +656,17 @@ fn parse_program<'js>(
     };
 
     if let Some(setup) = setup {
-        match build_handle(ctx, gap, relayout, &state) {
-            Ok(handle) => {
-                budget.arm(ARRANGE_BUDGET);
-                let result = setup.call::<_, JsValue>((handle,));
-                let expired = budget.expired();
-                budget.disarm();
-                if let Err(err) = result {
-                    let message = if expired {
-                        "the layout ran too long (infinite loop?)".to_owned()
-                    } else {
-                        super::format_error(ctx, &err)
-                    };
-                    errors.error(path, format!("layout setup failed: {message}"));
-                }
-            }
-            Err(err) => errors.error(path, format!("cannot build the layout handle: {err}")),
+        let result = with_budget(budget, ctx, || {
+            let handle = build_handle(ctx, gap, relayout, &state)?;
+            setup.call::<_, ()>((handle,)).map_err(|err| {
+                return LayoutError {
+                    message: super::format_error(ctx, &err),
+                };
+            })?;
+            return Ok(());
+        });
+        if let Err(err) = result {
+            errors.error(path, format!("layout setup failed: {err}"));
         }
     }
 
@@ -1266,6 +1283,9 @@ fn warn_unknown_object(object: &Object<'_>, path: &str, known: &[&str], errors: 
         }
     }
 }
+
+#[cfg(test)]
+mod budget_tests;
 
 #[cfg(test)]
 mod tests {
