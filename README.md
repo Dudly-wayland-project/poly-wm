@@ -23,30 +23,6 @@ configuration is a JavaScript file that is watched and reloaded as it is edited.
   built-in column fallback when a script fails. See
   [Layouts](docs/config.md#layouts) and the
   [examples](docs/examples/).
-- **Window management.** Per-output workspace stacks, directional focus,
-  moving and swapping windows, minimize and restore, independent floating
-  windows, compositor-managed and client fullscreen, plus window and layer
-  rules.
-- **Visuals.** Rounded corners, borders, shadows, Kawase blur with an xray
-  mode and client blur regions, animations, opacity, per-window GLSL shaders
-  and cursor themes.
-- **Displays.** Fractional scaling, mode/transform/position control,
-  automatic variable refresh rate, direct scan-out of fullscreen windows,
-  opt-in overlay planes, and presentation timings with frame metrics.
-- **Input.** libinput device settings, xkb keyboard layouts, key, mouse,
-  scroll and touchpad bindings, pointer gestures, tablets, input methods,
-  virtual keyboards, relative pointers, pointer warping and shortcut
-  inhibition.
-- **Integration.** XWayland through `xwayland-satellite`, layer shell, session
-  lock, idle notification and inhibition, xdg activation, foreign toplevels,
-  data-control, screenshots and screencasts (`wlr-screencopy` and
-  `ext-image-copy-capture`), desktop portal routing, and optional D-Bus
-  notifications.
-- **Control.** A JavaScript configuration with includes, validation and live
-  reload; newline-delimited JSON IPC; `poly msg`, an event stream and runtime
-  metrics.
-- **Backends.** Native `udev` (DRM/KMS), nested `winit`, and `headless` for
-  tests and CI.
 
 ## Documentation
 
