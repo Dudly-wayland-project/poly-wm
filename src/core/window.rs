@@ -238,7 +238,7 @@ pub fn map_window(state: &mut State, root: &WlSurface) {
             SERIAL_COUNTER.next_serial(),
         );
     } else {
-        LayoutManager::relayout(state);
+        LayoutManager::relayout_dirty(state);
     }
     state.core.queue_redraw_all();
 }
@@ -349,7 +349,7 @@ pub fn on_window_destroyed(state: &mut State, root: &WlSurface) {
         focus_next_window(state, previous_workspace, preferred_focus);
     }
 
-    LayoutManager::relayout(state);
+    LayoutManager::relayout_dirty(state);
     crate::core::focus::update_keyboard_focus(state);
     state.core.queue_redraw_all();
 }
@@ -594,7 +594,7 @@ pub fn unmap_window(state: &mut State, root: &WlSurface, window: Window) {
         focus_next_window(state, previous_workspace, preferred_focus);
     }
 
-    LayoutManager::relayout(state);
+    LayoutManager::relayout_dirty(state);
     crate::core::focus::update_keyboard_focus(state);
     state.core.queue_redraw_all();
 }
@@ -632,7 +632,7 @@ pub fn focus_window(
     };
     keyboard.set_focus(state, surface, serial);
 
-    // Reflow and update the `Activated` state of every window. Focus changes
-    // the tiled insertion point, and clients expect a configure.
-    LayoutManager::relayout(state);
+    // Update both focus workspaces and every scripted layout that can observe
+    // global ctx.focused, including the configure carrying Activated.
+    LayoutManager::relayout_dirty(state);
 }

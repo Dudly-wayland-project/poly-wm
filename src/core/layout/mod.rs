@@ -12,6 +12,7 @@
 //! screen until every client in the reflow acknowledged its new size, so a
 //! layout switch does not tear (`layout/transaction.rs`).
 
+mod space;
 mod transaction;
 
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,7 @@ use smithay::wayland::seat::WaylandFocus as _;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, XdgToplevelSurfaceData};
 use tracing::{debug, trace, warn};
 
+use self::space::sync_space;
 use crate::core::focus::{set_window_focus, update_keyboard_focus};
 use crate::core::handlers::layer_shell::work_area;
 use crate::core::handlers::misc::window_title_and_app_id;
@@ -355,6 +357,8 @@ struct Workspace {
     floating: Vec<u64>,
     layout: String,
     focus: Option<u64>,
+    /// Membership, layout options or geometry changed since arrangement.
+    dirty: bool,
 }
 
 impl Workspace {
@@ -365,6 +369,7 @@ impl Workspace {
             floating: Vec::new(),
             layout: name,
             focus: None,
+            dirty: true,
         };
     }
 
@@ -493,6 +498,9 @@ impl OutputLayout {
 
     fn ws_mut(&mut self) -> &mut Workspace {
         let index = self.active.min(self.workspaces.len().saturating_sub(1));
+        // All mutations through the active-workspace accessor affect its
+        // layout. Mutations by index mark their workspace explicitly.
+        self.workspaces[index].dirty = true;
         return &mut self.workspaces[index];
     }
 
@@ -670,6 +678,11 @@ pub struct LayoutManager {
     /// this the window could stay frozen one frame short of 100% alpha/scale.
     animations_running: bool,
     dirty_space: bool,
+    /// Last locations written to Space; membership and order remain owned by
+    /// Space itself. Direct initial mapping updates this cache too.
+    space_locations: HashMap<u64, Point<i32, Logical>>,
+    /// Focus used by the last arrangement. Scripts see global `ctx.focused`.
+    layout_focus: Option<u64>,
     warned: HashSet<String>,
     /// Windows that were destroyed but are still fading out as baked
     /// snapshots.
@@ -708,6 +721,8 @@ impl LayoutManager {
             animation_timer: None,
             animations_running: false,
             dirty_space: false,
+            space_locations: HashMap::new(),
+            layout_focus: None,
             warned: HashSet::new(),
             closing: Vec::new(),
             pending_unmap_closing: HashMap::new(),
@@ -747,6 +762,7 @@ impl LayoutManager {
         let default = self.default_layout.clone();
         for layout in self.outputs.values_mut() {
             for workspace in &mut layout.workspaces {
+                workspace.dirty = true;
                 if !valid(&workspace.layout) {
                     workspace.layout = default.clone();
                 }
@@ -1358,6 +1374,7 @@ impl LayoutManager {
             .core
             .space
             .map_element(window.clone(), rect.loc, false);
+        state.core.layout.space_locations.insert(id, rect.loc);
         debug!(
             "mapped window {id} ({:?}) on {:?} at {rect:?} floating={floating} focus={focus_on_map}",
             app_id.unwrap_or(""),
@@ -1429,6 +1446,9 @@ impl LayoutManager {
         if let Some(output) = &managed.output {
             if let Some(layout) = manager.outputs.get_mut(output) {
                 for workspace in &mut layout.workspaces {
+                    if workspace.contains(id) {
+                        workspace.dirty = true;
+                    }
                     workspace.tiled.retain(|entry| return *entry != id);
                     workspace.floating.retain(|entry| return *entry != id);
                     if workspace.focus == Some(id) {
@@ -1518,7 +1538,7 @@ impl LayoutManager {
             managed.target_rect = clamped;
             managed.animation = None;
         }
-        Self::relayout(state);
+        Self::relayout_output(state, output);
         state.core.layout.dirty_space = true;
         state.core.queue_redraw(output);
     }
@@ -1526,12 +1546,49 @@ impl LayoutManager {
     /// Recompute every output's geometry and apply it.
     pub fn relayout(state: &mut State) {
         let started = Instant::now();
+        for layout in state.core.layout.outputs.values_mut() {
+            for workspace in &mut layout.workspaces {
+                workspace.dirty = true;
+            }
+        }
+        Self::relayout_measured(state, started);
+    }
+
+    /// Recompute the workspaces of an output after its geometry changes.
+    pub fn relayout_output(state: &mut State, output: &smithay::output::Output) {
+        let started = Instant::now();
+        if let Some(layout) = state.core.layout.outputs.get_mut(output) {
+            for workspace in &mut layout.workspaces {
+                workspace.dirty = true;
+            }
+        }
+        Self::relayout_measured(state, started);
+    }
+
+    /// Recompute only workspaces invalidated by a local operation or focus.
+    pub fn relayout_dirty(state: &mut State) {
+        Self::relayout_measured(state, Instant::now());
+    }
+
+    fn relayout_measured(state: &mut State, started: Instant) {
         Self::relayout_inner(state);
         // Arrangement may change membership, layout fallback or window flags.
         // Animation ticks and floating geometry updates bypass this path.
         state.core.ipc.invalidation.layout();
         state.core.metrics.layout_relayout.record(started.elapsed());
         return;
+    }
+
+    fn invalidate_window(&mut self, id: u64) {
+        if let Some((output, index)) = self.workspace_of(id) {
+            if let Some(workspace) = self
+                .outputs
+                .get_mut(&output)
+                .and_then(|layout| return layout.workspaces.get_mut(index))
+            {
+                workspace.dirty = true;
+            }
+        }
     }
 
     fn relayout_inner(state: &mut State) {
@@ -1544,7 +1601,32 @@ impl LayoutManager {
         state.core.layout.assign_workspace_ids();
 
         let mut desired: HashMap<u64, Rectangle<i32, Logical>> = HashMap::new();
+        let mut affected = HashSet::new();
         let focused = focused_id(state);
+        let previous_focus = state.core.layout.layout_focus;
+        if previous_focus != focused {
+            if let Some(id) = previous_focus {
+                state.core.layout.invalidate_window(id);
+            }
+            if let Some(id) = focused {
+                state.core.layout.invalidate_window(id);
+            }
+            // A script may use the globally focused id even when it belongs
+            // to another workspace. Native columns have no such dependency.
+            let manager = &mut state.core.layout;
+            for layout in manager.outputs.values_mut() {
+                for workspace in &mut layout.workspaces {
+                    if manager
+                        .programs
+                        .as_ref()
+                        .is_some_and(|programs| return programs.has(&workspace.layout))
+                    {
+                        workspace.dirty = true;
+                    }
+                }
+            }
+        }
+        state.core.layout.layout_focus = focused;
         for output in &outputs {
             let Some(area) = Self::layout_area(state, output) else {
                 continue;
@@ -1560,6 +1642,23 @@ impl LayoutManager {
                 .map(|layout| return layout.workspaces.len())
                 .unwrap_or(0);
             for index in 0..count {
+                let workspace = &mut state
+                    .core
+                    .layout
+                    .outputs
+                    .get_mut(output)
+                    .expect("a mapped output was ensured before arrangement")
+                    .workspaces[index];
+                if !std::mem::take(&mut workspace.dirty) {
+                    continue;
+                }
+                affected.extend(
+                    workspace
+                        .tiled
+                        .iter()
+                        .chain(workspace.floating.iter())
+                        .copied(),
+                );
                 desired.extend(Self::workspace_desired(
                     state,
                     output,
@@ -1572,13 +1671,13 @@ impl LayoutManager {
             }
         }
 
-        apply_desired(state, desired, now);
+        apply_desired_scoped(state, desired, &affected, now);
         sync_space(state);
     }
 
     /// The rectangles the active layout gives every window of one workspace.
     ///
-    /// `relayout` arranges every workspace this way; `map_window` uses the
+    /// Relayout arranges invalidated workspaces this way; `map_window` uses the
     /// same function for the workspace a new window just joined, so the
     /// rectangle it opens at is the one the next `relayout` will keep.
     fn workspace_desired(
@@ -1907,7 +2006,7 @@ impl LayoutManager {
             }
         }
         state.core.layout.dirty_space = true;
-        Self::relayout(state);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
     }
 
@@ -1927,7 +2026,7 @@ impl LayoutManager {
             _ => Some(FullscreenMode::Fullscreen),
         };
         set_fullscreen_mode(state, id, next);
-        Self::relayout(state);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
     }
 
@@ -1947,7 +2046,7 @@ impl LayoutManager {
             _ => Some(FullscreenMode::Windowed),
         };
         set_fullscreen_mode(state, id, next);
-        Self::relayout(state);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
     }
 
@@ -1962,7 +2061,7 @@ impl LayoutManager {
             return;
         };
         set_fullscreen_mode(state, id, mode);
-        Self::relayout(state);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
     }
 
@@ -1999,12 +2098,13 @@ impl LayoutManager {
         let index = index.min(layout.workspaces.len().saturating_sub(1));
         if let Some(workspace) = layout.workspaces.get_mut(index) {
             workspace.layout = name.to_owned();
+            workspace.dirty = true;
         }
         debug!(
             "output {} workspace {index} now uses layout {name}",
             output.name()
         );
-        Self::relayout(state);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
         return Ok(());
     }
@@ -2037,7 +2137,7 @@ impl LayoutManager {
         if let Some(layout) = state.core.layout.outputs.get_mut(&output) {
             layout.ws_mut().layout = name;
         }
-        Self::relayout(state);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
     }
 
@@ -2093,6 +2193,14 @@ impl LayoutManager {
             .is_some_and(|programs| return programs.take_relayout())
         {
             effects.relayout = true;
+            // `ctx.state` can be shared by this layout across workspaces.
+            // Keep an explicit ctx.relayout() as a global invalidation, even
+            // though the action's ordinary effects are workspace-local.
+            for layout in state.core.layout.outputs.values_mut() {
+                for workspace in &mut layout.workspaces {
+                    workspace.dirty = true;
+                }
+            }
         }
         Self::apply_layout_effects(state, &output, index, effects);
     }
@@ -2105,6 +2213,17 @@ impl LayoutManager {
         effects: LayoutEffects,
     ) {
         let mut changed = false;
+        if effects.relayout {
+            if let Some(workspace) = state
+                .core
+                .layout
+                .outputs
+                .get_mut(output)
+                .and_then(|layout| return layout.workspaces.get_mut(index))
+            {
+                workspace.dirty = true;
+            }
+        }
 
         if let Some(order) = effects.order {
             // `ctx.windows` only lists the windows the layout places, so a
@@ -2134,6 +2253,7 @@ impl LayoutManager {
                     ));
                 };
                 workspace.tiled = merged;
+                workspace.dirty = true;
                 return Ok(());
             })();
             match result {
@@ -2172,7 +2292,16 @@ impl LayoutManager {
         }
 
         if !relaid_out && (effects.relayout || changed) {
-            Self::relayout(state);
+            if let Some(workspace) = state
+                .core
+                .layout
+                .outputs
+                .get_mut(output)
+                .and_then(|layout| return layout.workspaces.get_mut(index))
+            {
+                workspace.dirty = true;
+            }
+            Self::relayout_dirty(state);
             state.core.queue_redraw_all();
         }
     }
@@ -2314,7 +2443,8 @@ impl LayoutManager {
             set_window_focus(state, None);
         }
         state.core.layout.dirty_space = true;
-        Self::relayout(state);
+        state.core.layout.invalidate_window(id);
+        Self::relayout_dirty(state);
         if had_focus {
             Self::restore_workspace_focus(state, &output);
         }
@@ -2359,6 +2489,7 @@ impl LayoutManager {
         }
         managed.minimized = false;
         managed.animation = None;
+        state.core.layout.invalidate_window(id);
         state.core.layout.dirty_space = true;
         return true;
     }
@@ -2450,7 +2581,7 @@ impl LayoutManager {
             return;
         };
         layout.ws_mut().tiled.swap(from, to);
-        Self::relayout(state);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
     }
 
@@ -2540,10 +2671,12 @@ impl LayoutManager {
             return;
         }
         layout.workspaces.swap(current, target as usize);
+        layout.workspaces[current].dirty = true;
+        layout.workspaces[target as usize].dirty = true;
         layout.active = target as usize;
         layout.switch = None;
         state.core.layout.dirty_space = true;
-        Self::relayout(state);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
     }
 
@@ -2562,7 +2695,7 @@ impl LayoutManager {
         }
         Self::set_active_workspace(state, output, index);
         if !Self::restore_workspace_focus(state, output) {
-            Self::relayout(state);
+            Self::relayout_dirty(state);
         }
         state.core.queue_redraw_all();
         ensure_animation_timer(state);
@@ -2658,6 +2791,9 @@ impl LayoutManager {
         };
         layout.ensure_workspace(index, &default_layout);
         for workspace in &mut layout.workspaces {
+            if workspace.contains(id) {
+                workspace.dirty = true;
+            }
             workspace.tiled.retain(|entry| return *entry != id);
             workspace.floating.retain(|entry| return *entry != id);
             if workspace.focus == Some(id) {
@@ -2665,6 +2801,7 @@ impl LayoutManager {
             }
         }
         if let Some(workspace) = layout.workspaces.get_mut(index) {
+            workspace.dirty = true;
             if tiled {
                 workspace.tiled.push(id);
             } else {
@@ -3058,7 +3195,7 @@ impl LayoutManager {
             }
         }
         if changed {
-            Self::relayout(state);
+            Self::relayout_dirty(state);
         }
         state.core.layout.dirty_space = true;
         state.core.queue_redraw_all();
@@ -3087,7 +3224,8 @@ impl LayoutManager {
         // Leave the window where the user dropped it; `relayout` then animates
         // from here into the previewed layout slot.
         managed.target_rect = from;
-        Self::relayout(state);
+        state.core.layout.invalidate_window(id);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
     }
 
@@ -3414,6 +3552,9 @@ impl LayoutManager {
         managed.floating_rect = slot.rect;
         for layout in state.core.layout.outputs.values_mut() {
             for workspace in &mut layout.workspaces {
+                if workspace.contains(id) {
+                    workspace.dirty = true;
+                }
                 workspace.tiled.retain(|entry| return *entry != id);
                 workspace.floating.retain(|entry| return *entry != id);
             }
@@ -3425,22 +3566,28 @@ impl LayoutManager {
             if let Some(workspace) = layout.workspaces.get_mut(slot.workspace) {
                 let index = slot.index.min(workspace.tiled.len());
                 workspace.tiled.insert(index, id);
+                workspace.dirty = true;
             }
         }
         state.core.layout.dirty_space = true;
-        Self::relayout(state);
+        Self::relayout_dirty(state);
         state.core.queue_redraw_all();
     }
 
-    /// Move a window's output association (cross-output drag).
-    pub fn assign_output(state: &mut State, window: &Window, output: smithay::output::Output) {
+    /// Move a window's output association (cross-output drag). Returns whether
+    /// membership changed; the caller arranges after updating the drag rect.
+    pub fn assign_output(
+        state: &mut State,
+        window: &Window,
+        output: smithay::output::Output,
+    ) -> bool {
         let Some(id) = state
             .core
             .layout
             .by_window(window)
             .map(|managed| return managed.id)
         else {
-            return;
+            return false;
         };
         let same = state
             .core
@@ -3449,7 +3596,7 @@ impl LayoutManager {
             .get(&id)
             .is_some_and(|managed| return managed.output.as_ref() == Some(&output));
         if same {
-            return;
+            return false;
         }
         let tiled = state
             .core
@@ -3459,6 +3606,9 @@ impl LayoutManager {
             .is_some_and(|managed| return managed.tiled);
         for layout in state.core.layout.outputs.values_mut() {
             for workspace in &mut layout.workspaces {
+                if workspace.contains(id) {
+                    workspace.dirty = true;
+                }
                 workspace.tiled.retain(|entry| return *entry != id);
                 workspace.floating.retain(|entry| return *entry != id);
             }
@@ -3477,6 +3627,7 @@ impl LayoutManager {
         state.core.layout.dirty_space = true;
         state.core.ipc.invalidation.layout();
         state.core.queue_redraw_all();
+        return true;
     }
 
     /// The work area of the output containing `location`, if any.
@@ -3576,6 +3727,23 @@ fn ensure_all_outputs(manager: &mut LayoutManager, outputs: &[smithay::output::O
             .windows
             .get(&id)
             .is_some_and(|window| return window.tiled);
+        // Keep the disconnected output's layout names and stable workspace
+        // ids for reconnect, but do not leave migrated windows in its lists.
+        if let Some(layout) = output
+            .as_ref()
+            .and_then(|output| return manager.outputs.get_mut(output))
+        {
+            for workspace in &mut layout.workspaces {
+                if workspace.contains(id) {
+                    workspace.dirty = true;
+                    workspace.tiled.retain(|entry| return *entry != id);
+                    workspace.floating.retain(|entry| return *entry != id);
+                    if workspace.focus == Some(id) {
+                        workspace.focus = None;
+                    }
+                }
+            }
+        }
         if let Some(window) = manager.windows.get_mut(&id) {
             window.output = Some(first.clone());
         }
@@ -3624,20 +3792,6 @@ fn ensure_animation_timer(state: &mut State) {
     }
 }
 
-/// Retire a finished transaction before replacing its layout. Its clients may
-/// still have commits queued behind released blockers until they are notified.
-fn retire_pending(state: &mut State) {
-    if let Some(pending) = state.core.layout.pending.take() {
-        for window in state.core.layout.windows.values_mut() {
-            window.pending = None;
-        }
-        state.core.layout.released.push(ReleasedTransaction {
-            watcher: pending.watcher,
-            clients: pending.clients,
-        });
-    }
-}
-
 /// Notify clients of transactions that have finished since the last iteration.
 ///
 /// A completed transaction can be retired by another reflow before the tick
@@ -3668,7 +3822,18 @@ fn notify_blockers_cleared(state: &mut State, clients: &[Client]) {
     }
 }
 
+#[cfg(test)]
 fn apply_desired(state: &mut State, desired: HashMap<u64, Rectangle<i32, Logical>>, now: Instant) {
+    let affected = state.core.layout.windows.keys().copied().collect();
+    apply_desired_scoped(state, desired, &affected, now);
+}
+
+fn apply_desired_scoped(
+    state: &mut State,
+    desired: HashMap<u64, Rectangle<i32, Logical>>,
+    affected: &HashSet<u64>,
+    now: Instant,
+) {
     // Keep unanswered serials and already-blocked peers in the same cohort.
     // Repeated arrangements, including ones that send no configure at all,
     // must not release them or restart their original 300 ms deadline.
@@ -3679,18 +3844,30 @@ fn apply_desired(state: &mut State, desired: HashMap<u64, Rectangle<i32, Logical
         .as_ref()
         .and_then(|pending| return pending.watcher.join());
     let continuing = transaction.is_some();
-    if !continuing {
-        retire_pending(state);
-    }
     let transaction = transaction.unwrap_or_default();
-    let mut targets = HashMap::new();
-    let mut clients = state
-        .core
-        .layout
-        .pending
-        .take()
-        .map(|pending| return pending.clients)
-        .unwrap_or_default();
+    let (mut targets, mut clients) = match state.core.layout.pending.take() {
+        Some(pending) if continuing => (pending.targets, pending.clients),
+        Some(pending) => {
+            // A completed cohort can still have blocked commits waiting for
+            // notification. Keep its unaffected targets too: a local reflow
+            // must not lose geometry awaiting application on another workspace.
+            for window in state.core.layout.windows.values_mut() {
+                window.pending = None;
+            }
+            state.core.layout.released.push(ReleasedTransaction {
+                watcher: pending.watcher,
+                clients: pending.clients,
+            });
+            (pending.targets, Vec::new())
+        }
+        None => (HashMap::new(), Vec::new()),
+    };
+    targets.retain(|id, _| {
+        return !affected.contains(id)
+            && state.core.layout.windows.get(id).is_some_and(|window| {
+                return !window.minimized && window.drag_rect.is_none() && window.resize.is_none();
+            });
+    });
     let general_no_csd = state.core.config.general.prefer_no_csd;
     let focus_root = state.core.last_window_focus.clone();
     let event_loop_handle = state.core.event_loop_handle.clone();
@@ -3833,72 +4010,6 @@ fn apply_targets(state: &mut State, targets: HashMap<u64, Rectangle<i32, Logical
     }
     manager.dirty_space = true;
     state.core.queue_redraw_all();
-}
-
-fn sync_space(state: &mut State) {
-    let now = Instant::now();
-    let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
-    let mut tiled = Vec::new();
-    let mut floating = Vec::new();
-    let mut fullscreen = Vec::new();
-    for output in &outputs {
-        let Some(area) = state.core.space.output_geometry(output) else {
-            continue;
-        };
-        let view = state.core.layout.view(output, area, now);
-        for placed in state.core.layout.windows_on_output(output, &view, now) {
-            let id = placed.managed.id;
-            let location = placed.rect.loc;
-            if placed.managed.fullscreen == Some(FullscreenMode::Fullscreen) {
-                fullscreen.push((id, location));
-            } else if placed.managed.tiled {
-                tiled.push((id, location));
-            } else {
-                floating.push((id, location));
-            }
-        }
-    }
-    let mut order = tiled;
-    order.extend(floating);
-    order.extend(fullscreen);
-    let known = order
-        .iter()
-        .map(|(id, _)| return *id)
-        .collect::<HashSet<_>>();
-    for id in state.core.layout.windows.keys().copied() {
-        if known.contains(&id) {
-            continue;
-        }
-        let Some(managed) = state.core.layout.windows.get(&id) else {
-            continue;
-        };
-        // A minimized window is deliberately absent from the space; the
-        // fallback exists for windows the layout does not place yet, not for
-        // ones the user hid.
-        if managed.minimized {
-            continue;
-        }
-        let location = managed.rect_at(now).loc;
-        order.push((id, location));
-    }
-
-    for (id, location) in order {
-        let Some(window) = state
-            .core
-            .layout
-            .windows
-            .get(&id)
-            .map(|managed| return managed.window.clone())
-        else {
-            continue;
-        };
-        // Always map, even when the location is unchanged: `Space::map_element`
-        // is what applies the back-to-front order. Skipping unchanged windows
-        // would leave them at their old stacking position.
-        trace!("layout places window {id} at {location:?}");
-        state.core.space.map_element(window, location, false);
-    }
-    state.core.layout.dirty_space = false;
 }
 
 impl ManagedWindow {
@@ -4147,6 +4258,7 @@ fn set_fullscreen_mode(state: &mut State, id: u64, mode: Option<FullscreenMode>)
     }
     managed.fullscreen = mode;
     managed.animation = None;
+    state.core.layout.invalidate_window(id);
     state.core.layout.dirty_space = true;
 }
 
@@ -4483,6 +4595,7 @@ fn from_layout_rect(rect: LayoutRect) -> Rectangle<i32, Logical> {
 
 #[cfg(test)]
 mod tests {
+    mod incremental;
     mod regression;
 
     use super::*;

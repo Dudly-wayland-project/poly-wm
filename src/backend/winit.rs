@@ -156,7 +156,7 @@ impl Winit {
                         // cache, so without rearranging it the windows keep
                         // the old size until a layer surface changes.
                         layer_map_for_output(&event_output).arrange();
-                        crate::core::layout::LayoutManager::relayout(state);
+                        crate::core::layout::LayoutManager::relayout_output(state, &event_output);
                         state.core.queue_redraw(&event_output);
                     }
                     WinitEvent::Focus(_) => (),

@@ -140,7 +140,7 @@ impl MoveGrab {
                     // The window leaves `ctx.windows` and the layout reflows once;
                     // its own rectangle does not jump.
                     LayoutManager::float_window(state, &self.window, slot.rect);
-                    LayoutManager::relayout(state);
+                    LayoutManager::relayout_dirty(state);
                     *floated = true;
                 }
                 MoveMode::Reorder { active, .. } => {
@@ -190,13 +190,17 @@ impl MoveGrab {
 
         // Follow the pointer onto another output as soon as it crosses the
         // boundary; the final position is already resolved on release.
-        if let Some((output, _)) = LayoutManager::work_area_at(state, self.pointer) {
-            LayoutManager::assign_output(state, &self.window, output);
-        }
+        let reassigned =
+            LayoutManager::work_area_at(state, self.pointer).is_some_and(|(output, _)| {
+                return LayoutManager::assign_output(state, &self.window, output);
+            });
 
         trace!("moving window to {location:?}");
         let rect = Rectangle::new(location, self.size);
         LayoutManager::move_floating(state, &self.window, rect);
+        if reassigned {
+            LayoutManager::relayout_dirty(state);
+        }
         state.core.queue_redraw_all();
     }
 
@@ -210,7 +214,9 @@ impl MoveGrab {
                     Rectangle::new(self.original_location, self.size),
                 );
                 if let Some(output) = output {
-                    LayoutManager::assign_output(state, &self.window, output.clone());
+                    if LayoutManager::assign_output(state, &self.window, output.clone()) {
+                        LayoutManager::relayout_dirty(state);
+                    }
                 }
             }
             MoveMode::Reorder { slot, .. } | MoveMode::Tiled { slot, .. } => {

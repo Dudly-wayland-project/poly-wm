@@ -943,6 +943,14 @@ not belong to the workspace are ignored. A runtime layout error is logged and
 the built-in column layout is used for that arrangement. A layout can request
 another arrangement by calling `ctx.relayout()`.
 
+Local membership, order, fullscreen and layout changes arrange only the
+affected workspaces. Output geometry changes arrange that output's workspaces;
+configuration reloads arrange all outputs. Focus changes also arrange every
+scripted workspace because `ctx.focused` is global. Layout code must not depend
+on unrelated operations calling `arrange`; use `ctx.workspace.id` to separate
+per-workspace state. An explicit `ctx.relayout()` still requests a global
+arrangement, including when called by an action that changes shared state.
+
 ### Layout context
 
 `ctx` contains:
@@ -1004,7 +1012,7 @@ The supported effects are:
 | `focus` | Window id to focus. It must belong to the action's workspace. |
 | `order` | Complete new order of the workspace's tiled window ids. It must be a permutation of the current ids; membership is owned by the compositor. |
 | `switch_workspace` | 1-based workspace number on the action's output to switch to. |
-| `relayout` | `true` asks for another `arrange` call even when no other effect changed. |
+| `relayout` | `true` asks for another `arrange` call for the action's workspace even when no other effect changed. Use `ctx.relayout()` when shared state requires a global arrangement. |
 
 Unknown fields are ignored, so a layout can keep bookkeeping in the same object.
 Returning nothing is allowed.

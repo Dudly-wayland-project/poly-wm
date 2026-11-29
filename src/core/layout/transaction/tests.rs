@@ -230,3 +230,35 @@ fn starting_a_drag_releases_its_old_configure_participation() {
     assert_eq!(blocker.state(), BlockerState::Released);
     assert!(state.core.layout.pending.is_none());
 }
+
+#[test]
+fn scoped_reflow_preserves_unaffected_targets_after_the_old_cohort_expires() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = two_windows(&mut display, &mut state);
+    let old_target = state.core.layout.pending.as_ref().unwrap().targets[&ids[1]];
+    let transaction = &state.core.layout.windows[&ids[1]]
+        .pending
+        .as_ref()
+        .unwrap()
+        .transaction;
+    transaction.inner.completed.store(true, Ordering::Relaxed);
+    let desired = HashMap::from([(ids[0], state.core.layout.windows[&ids[0]].target_rect)]);
+    apply_desired_scoped(
+        &mut state,
+        desired,
+        &HashSet::from([ids[0]]),
+        Instant::now(),
+    );
+    let retained = state
+        .core
+        .layout
+        .pending
+        .as_ref()
+        .and_then(|pending| return pending.targets.get(&ids[1]))
+        .copied()
+        .unwrap_or(state.core.layout.windows[&ids[1]].target_rect);
+    assert_eq!(retained, old_target);
+    assert_eq!(state.core.layout.released.len(), 1);
+    notify_released_transactions(&mut state);
+    assert!(state.core.layout.released.is_empty());
+}

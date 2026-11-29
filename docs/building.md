@@ -340,6 +340,10 @@ a scripted layout. It compares deltas of P0 `layout.relayout` totals and sample
 counts; it does not measure scene construction or display latency. See
 [the layout benchmark guide](../tools/layout-bench/README.md) for setup,
 additional workloads and measurement limits.
+Use `--windows 128 --workspaces 8` to exercise workspace-scoped arrangement,
+and `--operation move-window` to include tiled-order changes and incremental
+Space restacking. Freeze both binaries with the same correctness fixes and
+release profile before comparing them.
 
 To check SHM capture pixels in a private nested session, install Weston (including
 `weston-simple-shm`) and Python 3, then run:

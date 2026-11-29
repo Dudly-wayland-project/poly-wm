@@ -40,7 +40,7 @@ def build_client(root):
     return root / "client"
 
 
-def run(binary, client_path, root, layout, windows, workspaces, requests):
+def run(binary, client_path, root, layout, windows, workspaces, requests, operation):
     root.mkdir()
     runtime = root / "runtime"
     runtime.mkdir(mode=0o700)
@@ -106,24 +106,29 @@ default_layout(''' + json.dumps(layout) + ''');
                         request({"Action": {"MoveWindowToWorkspace": {"index": index % workspaces + 1}}})
                     # Moving can release transactions and schedule a redraw;
                     # warm the exact repeated request before taking a delta.
-                    switch = {"LayoutSwitch": {"output": "headless", "name": layout}}
+                    command = ({"LayoutSwitch": {"output": "headless", "name": layout}}
+                               if operation == "layout-switch" else {"Action": "MoveWindowRight"})
                     for _ in range(128):
-                        request(switch)
+                        request(command)
                     live = request("Windows")["Windows"]
                     assert len(live) == windows
                     assert len({w["workspace"] for w in live}) == workspaces
                     assert all(w["layout"] == layout for w in request("Workspaces")["Workspaces"])
                     before = request("Metrics")["Metrics"]
                     for _ in range(requests):
-                        request(switch)
+                        request(command)
                     after = request("Metrics")["Metrics"]
                     first = before["layout"]["relayout"]
                     last = after["layout"]["relayout"]
                     samples = last["samples"] - first["samples"]
                     total_ns = last["total_ns"] - first["total_ns"]
                     assert samples == requests, (samples, requests)
+                    final_windows = request("Windows")["Windows"]
+                    assert {w["id"]: w for w in final_windows} == {w["id"]: w for w in live}
+                    assert all(w["layout"] == layout for w in request("Workspaces")["Workspaces"])
                     result = {"binary": str(binary), "layout": layout, "windows": windows,
                               "workspaces": workspaces, "requests": requests, "samples": samples,
+                              "operation": operation,
                               "relayout_total_ns": total_ns, "relayout_ns_per_call": total_ns / samples,
                               "before": before, "after": after}
                     (root / "results.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -155,11 +160,14 @@ def main():
     parser.add_argument("--windows", type=int, choices=range(2, 129), default=32, metavar="2..128")
     parser.add_argument("--workspaces", type=int, default=1)
     parser.add_argument("--requests", type=int, default=2000)
+    parser.add_argument("--operation", choices=["layout-switch", "move-window"], default="layout-switch")
     parser.add_argument("--rounds", type=int, default=1, help="number of ABBA rounds per layout")
     parser.add_argument("--artifacts-dir", type=Path)
     args = parser.parse_args()
     if args.requests < 1 or args.rounds < 1 or not 1 <= args.workspaces <= args.windows:
         parser.error("positive requests/rounds and 1 <= workspaces <= windows are required")
+    if args.operation == "move-window" and args.windows < args.workspaces * 2:
+        parser.error("move-window needs at least two windows per workspace")
     for command in ["cc", "pkg-config", "wayland-scanner"]:
         if shutil.which(command) is None:
             parser.error(f"{command} is required")
@@ -179,7 +187,7 @@ def main():
             for step, name in enumerate(["baseline", "candidate", "candidate", "baseline"]):
                 target = root / f"{layout}-{round_index}-{step}-{name}"
                 result = run(binaries[name], client, target, layout, args.windows,
-                             args.workspaces, args.requests)
+                             args.workspaces, args.requests, args.operation)
                 results.append({"name": name, **result})
                 print(f"{layout} {name}: {result['relayout_ns_per_call'] / 1000:.2f} us/call", flush=True)
     summary = {}

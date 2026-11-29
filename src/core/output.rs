@@ -356,7 +356,7 @@ fn settle(state: &mut State, output: &Output) {
     // `LayerMap` caches its non-exclusive zone from the old mode, and the layout
     // work area reads that cache.
     layer_map_for_output(output).arrange();
-    crate::core::layout::LayoutManager::relayout(state);
+    crate::core::layout::LayoutManager::relayout_output(state, output);
     crate::core::handlers::session_lock::reconfigure_lock_surfaces(state);
     state.core.queue_redraw(output);
 }

@@ -22,6 +22,14 @@ After mapping and distributing windows, the runner warms 128 repeated
 It checks window/workspace membership and the exact relayout sample count.
 There is no event-stream subscriber.
 
+Add `--operation move-window` to warm and measure repeated `MoveWindowRight`
+actions instead. This exercises tiled-order changes and incremental Space
+restacking; it requires at least two windows per workspace. The default
+`layout-switch` workload keeps membership and stacking stable, exercising the
+unchanged Space path and workspace-scoped arrangement. Compare one workspace
+against eight to distinguish Space savings from reduced arrangement scope.
+Keep pending-configure and JavaScript-budget fixes identical in both binaries.
+
 Results use deltas of P0 `layout.relayout.samples` and `total_ns`, with full
 before/after metrics, binary hashes, and environment information saved in the
 printed artifact directory.

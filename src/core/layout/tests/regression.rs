@@ -8,7 +8,7 @@ use smithay::reexports::wayland_server::Display;
 use super::*;
 use crate::core::test_support::{headless, mapped_window};
 
-fn map_windows(
+pub(super) fn map_windows(
     display: &mut Display<State>,
     state: &mut State,
     count: usize,
@@ -23,7 +23,7 @@ fn map_windows(
     return (peers, ids);
 }
 
-fn load_programs(source: &str) -> LayoutPrograms {
+pub(super) fn load_programs(source: &str) -> LayoutPrograms {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let base = std::path::Path::new("/tmp/opencode");
     let base = if base.is_dir() {
