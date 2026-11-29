@@ -18,8 +18,9 @@ keep them stable when editing this file.
   `poly-config/src/js/` executes the script (`builder.rs`), validates the tree
   (`parse.rs`) and bridges layouts (`layout.rs`). `docs/config.md` must stay in
   sync with all three.
-- The maintained documentation is `docs/config.md`, `docs/ipc.md`,
-  `docs/building.md`, `docs/installing.md` and this guide.
+- The maintained documentation is `README.md`, `CONTRIBUTING.md`, `SCOPE.md`,
+  `docs/config.md`, `docs/ipc.md`, `docs/building.md`, `docs/installing.md` and
+  this guide.
 
 ## 2. Engineering conventions
 
