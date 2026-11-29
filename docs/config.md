@@ -938,11 +938,14 @@ workspace of the focused output. A layout function:
 - must return positive widths and heights.
 
 An array is rejected: the window ids are the keys of the result, not its
-positions. A tiled window missing from the result is arranged by the built-in
-column fallback (floating windows keep their floating geometry), and ids that do
-not belong to the workspace are ignored. A runtime layout error is logged and
-the built-in column layout is used for that arrangement. A layout can request
-another arrangement by calling `ctx.relayout()`.
+positions. With `kind: "tiling"`, a layout participant missing from the result
+is arranged by the built-in column fallback. With `kind: "floating"`, an omitted
+participant keeps its saved floating position and size. Independent floating
+windows keep their own geometry; returned ids outside the layout's participants
+are ignored (except fullscreen ids when `handles_fullscreen` is enabled).
+A runtime layout error is logged and shown as a Toast: tiling layouts use the
+column fallback, while floating layouts retain floating geometry. A layout can
+request another arrangement by calling `ctx.relayout()`.
 
 Local membership, order, fullscreen and layout changes arrange only the
 affected workspaces. Output geometry changes arrange that output's workspaces;
@@ -964,8 +967,8 @@ arrangement, including when called by an action that changes shared state.
 | `ctx.output.work_area` | `{ x, y, w, h }` after layer-shell exclusive zones and `general.gap`. |
 | `ctx.workspace.id` | Layout-private workspace id. It follows the workspace when the stack is reordered; like window ids, it is only valid until the compositor restarts. |
 | `ctx.workspace.index` | 1-based position in the output's vertical workspace stack. |
-| `ctx.windows` | Tiled windows in layout order, excluding compositor-managed fullscreen windows; described below. |
-| `ctx.floating` | Array of floating window ids, bottom to top, excluding fullscreen windows. |
+| `ctx.windows` | Layout participants in logical order, excluding minimized and compositor-managed fullscreen windows; described below. Floating layouts receive their participants here too. |
+| `ctx.floating` | Array of independent floating window ids, bottom to top, excluding minimized and fullscreen windows. |
 | `ctx.fullscreen` | Array of fullscreen window ids. |
 | `ctx.focused` | Focused window id, or `undefined`. |
 | `ctx.options` | The merged `layout_options` for this output. |

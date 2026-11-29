@@ -58,7 +58,7 @@ fn stack(state: &State) -> Vec<u64> {
         .collect();
 }
 
-fn second_output(state: &mut State) -> smithay::output::Output {
+pub(super) fn second_output(state: &mut State) -> smithay::output::Output {
     use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
     let output = Output::new(
         "second".to_owned(),
@@ -537,7 +537,13 @@ fn minimize_restore_and_fullscreen_preserve_mapping_and_layer_order() {
     let layout = state.core.layout.outputs.get_mut(&output).unwrap();
     layout.ws_mut().tiled.retain(|id| return *id != ids[1]);
     layout.ws_mut().floating.push(ids[1]);
-    state.core.layout.windows.get_mut(&ids[1]).unwrap().tiled = false;
+    state
+        .core
+        .layout
+        .windows
+        .get_mut(&ids[1])
+        .unwrap()
+        .layout_managed = false;
     state
         .core
         .layout
@@ -599,7 +605,11 @@ fn sliding_workspaces_only_relocate_windows_and_finish_at_exact_targets() {
     );
     let area = state.core.space.output_geometry(&output).unwrap();
     let view = state.core.layout.view(&output, area, end);
-    for placed in state.core.layout.windows_on_output(&output, &view, end) {
+    for placed in state
+        .core
+        .layout
+        .windows_on_output(&output, &view, end, &state.core.space)
+    {
         assert_eq!(
             state.core.space.element_location(&placed.managed.window),
             Some(placed.rect.loc)

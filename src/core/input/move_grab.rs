@@ -94,7 +94,7 @@ impl MoveGrab {
             }
             (
                 managed.rect_at(std::time::Instant::now()),
-                managed.tiled,
+                managed.is_tiled(),
                 managed.output.clone(),
             )
         };
@@ -148,7 +148,13 @@ impl MoveGrab {
                     // rectangle detaches and follows the pointer.
                     *active = LayoutManager::begin_tiled_reorder(state, &self.window);
                 }
-                MoveMode::Floating { .. } | MoveMode::Ignore => {}
+                MoveMode::Floating { .. } => {
+                    if !LayoutManager::begin_floating_move(state, &self.window) {
+                        self.mode = MoveMode::Ignore;
+                        return;
+                    }
+                }
+                MoveMode::Ignore => {}
             }
         }
         if matches!(self.mode, MoveMode::Ignore) {
@@ -362,6 +368,7 @@ impl PointerGrab<State> for MoveGrab {
         } else if let MoveMode::Reorder { active: true, .. } = self.mode {
             LayoutManager::finish_tiled_reorder(data, &self.window);
         }
+        LayoutManager::finish_floating_move(data, &self.window);
         data.core.cursor_status = CursorImageStatus::default_named();
         data.core.queue_redraw_all();
     }

@@ -143,7 +143,7 @@ impl ResizeGrab {
             let managed = state.core.layout.by_window(window)?;
             (
                 managed.rect_at(std::time::Instant::now()),
-                managed.tiled,
+                managed.is_tiled(),
                 managed.fullscreen.is_some(),
             )
         };
@@ -228,6 +228,7 @@ impl ResizeGrab {
                 fixed_bottom: self.edges.contains(ResizeEdges::TOP),
             };
             if !LayoutManager::begin_resize(state, &self.window, self.original_rect, anchor) {
+                self.started = false;
                 return;
             }
         }

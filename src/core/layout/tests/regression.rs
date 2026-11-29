@@ -92,7 +92,7 @@ fn native_columns_preserve_membership_fullscreen_and_floating_geometry() {
         .fullscreen = Some(FullscreenMode::Windowed);
     let floating = area(60, 70, 300, 200);
     let managed = state.core.layout.windows.get_mut(&ids[5]).unwrap();
-    managed.tiled = false;
+    managed.layout_managed = false;
     managed.floating_rect = floating;
 
     let work_area = LayoutManager::layout_area(&state, &output).unwrap();
@@ -129,7 +129,13 @@ fn script_context_retains_metadata_hints_and_global_focus() {
         .get_mut(&ids[2])
         .unwrap()
         .fullscreen = Some(FullscreenMode::Fullscreen);
-    state.core.layout.windows.get_mut(&ids[3]).unwrap().tiled = false;
+    state
+        .core
+        .layout
+        .windows
+        .get_mut(&ids[3])
+        .unwrap()
+        .layout_managed = false;
     let window = &state.core.layout.windows[&ids[0]];
     with_states(&window.root, |states| {
         let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap();
@@ -346,7 +352,13 @@ fn shared_workspace_view_preserves_projection_and_stacking_during_a_slide() {
             curve: poly_config::AnimationCurve::Linear,
         },
     });
-    state.core.layout.windows.get_mut(&ids[2]).unwrap().tiled = false;
+    state
+        .core
+        .layout
+        .windows
+        .get_mut(&ids[2])
+        .unwrap()
+        .layout_managed = false;
     state
         .core
         .layout
@@ -357,7 +369,10 @@ fn shared_workspace_view_preserves_projection_and_stacking_during_a_slide() {
     let now = now + Duration::from_millis(100);
     let geometry = state.core.space.output_geometry(&output).unwrap();
     let view = state.core.layout.view(&output, geometry, now);
-    let placed = state.core.layout.windows_on_output(&output, &view, now);
+    let placed = state
+        .core
+        .layout
+        .windows_on_output(&output, &view, now, &state.core.space);
     assert_eq!(
         placed
             .iter()

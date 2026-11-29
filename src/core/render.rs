@@ -225,7 +225,10 @@ where
     let mut floating = Vec::new();
     let mut dragging = Vec::new();
     let mut tiled = Vec::new();
-    for placed in core.layout.windows_on_output(output, &view, now) {
+    for placed in core
+        .layout
+        .windows_on_output(output, &view, now, &core.space)
+    {
         let managed = placed.managed;
         // Workspaces that are off screen (or cards that the current zoom keeps
         // outside the output) cost nothing. During a slide both cards overlap
@@ -250,7 +253,7 @@ where
             alpha: managed.alpha_at(now) * managed.visuals.opacity,
             scale: open_scale,
             fullscreen: managed.fullscreen,
-            reordering: managed.tiled && LayoutManager::is_reordering(managed),
+            reordering: managed.is_tiled() && LayoutManager::is_reordering(managed),
             visuals: managed.visuals.clone(),
         };
         match managed.fullscreen {
@@ -258,7 +261,7 @@ where
             // A reordering tiled window follows the pointer and belongs on top
             // of the regular tiled stack, like a floating window.
             _ if entry.reordering => dragging.push(entry),
-            _ if managed.tiled => tiled.push(entry),
+            _ if managed.is_tiled() => tiled.push(entry),
             _ => floating.push(entry),
         }
     }

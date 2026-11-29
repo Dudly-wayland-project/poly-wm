@@ -26,11 +26,15 @@ fn placements(state: &State, now: Instant) -> Vec<(u64, Point<i32, Logical>)> {
             continue;
         };
         let view = state.core.layout.view(output, area, now);
-        for placed in state.core.layout.windows_on_output(output, &view, now) {
+        for placed in state
+            .core
+            .layout
+            .windows_on_output(output, &view, now, &state.core.space)
+        {
             let entry = (placed.managed.id, placed.rect.loc);
             if placed.managed.fullscreen == Some(FullscreenMode::Fullscreen) {
                 fullscreen.push(entry);
-            } else if placed.managed.tiled {
+            } else if placed.managed.is_tiled() {
                 tiled.push(entry);
             } else {
                 floating.push(entry);

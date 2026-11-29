@@ -421,7 +421,7 @@ pub(crate) fn take_closing_snapshot(
             managed.id,
             output,
             workspace,
-            managed.tiled,
+            managed.is_tiled(),
             managed.fullscreen == Some(crate::core::layout::FullscreenMode::Fullscreen),
             // The live window may still be scaling in; bake the frame the user
             // actually sees instead of jumping to the target size at close.
@@ -617,6 +617,12 @@ pub fn focus_window(
     }
 
     window.set_activated(true);
+
+    if state.core.layout.by_window(window).is_some_and(|managed| {
+        return state.core.last_window_focus.as_ref() != Some(&managed.root);
+    }) {
+        LayoutManager::raise_floating(state, window);
+    }
 
     // Remember the window focus so that on-demand layers and popups can hand
     // the keyboard back to it (see `core::focus`).
