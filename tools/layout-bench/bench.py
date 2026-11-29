@@ -53,6 +53,18 @@ layout("scripted", ctx => {
   for (const window of ctx.windows) result[window.id] = ctx.output.work_area;
   return result;
 });
+''' + ('''for (const name of ["floating", "floating-partial", "floating-empty"]) {
+  layout(name, {kind: "floating", arrange(ctx) {
+    const result = {};
+    ctx.windows.forEach((window, index) => {
+      if (name === "floating" || (name === "floating-partial" && index % 2 === 0)) {
+        result[window.id] = window.geometry;
+      }
+    });
+    return result;
+  }});
+}
+''' if layout.startswith("floating") else '') + '''
 default_layout(''' + json.dumps(layout) + ''');
 ''')
     env = dict(os.environ)
@@ -114,6 +126,9 @@ default_layout(''' + json.dumps(layout) + ''');
                     assert len(live) == windows
                     assert len({w["workspace"] for w in live}) == workspaces
                     assert all(w["layout"] == layout for w in request("Workspaces")["Workspaces"])
+                    if layout.startswith("floating"):
+                        assert all(w["is_floating"] and w["is_layout_managed"] for w in live)
+                        assert all(w["layout_kind"] == "floating" for w in request("Workspaces")["Workspaces"])
                     before = request("Metrics")["Metrics"]
                     for _ in range(requests):
                         request(command)
@@ -155,13 +170,15 @@ default_layout(''' + json.dumps(layout) + ''');
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, help="omit for standalone candidate measurements")
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--windows", type=int, choices=range(2, 129), default=32, metavar="2..128")
     parser.add_argument("--workspaces", type=int, default=1)
     parser.add_argument("--requests", type=int, default=2000)
     parser.add_argument("--operation", choices=["layout-switch", "move-window"], default="layout-switch")
     parser.add_argument("--rounds", type=int, default=1, help="number of ABBA rounds per layout")
+    parser.add_argument("--layouts", nargs="+", default=["columns", "scripted"],
+                        choices=["columns", "scripted", "floating", "floating-partial", "floating-empty"])
     parser.add_argument("--artifacts-dir", type=Path)
     args = parser.parse_args()
     if args.requests < 1 or args.rounds < 1 or not 1 <= args.workspaces <= args.windows:
@@ -171,7 +188,8 @@ def main():
     for command in ["cc", "pkg-config", "wayland-scanner"]:
         if shutil.which(command) is None:
             parser.error(f"{command} is required")
-    binaries = {name: getattr(args, name).resolve() for name in ["baseline", "candidate"]}
+    binaries = {name: getattr(args, name).resolve() for name in ["baseline", "candidate"]
+                if getattr(args, name) is not None}
     for binary in binaries.values():
         if not binary.is_file() or not os.access(binary, os.X_OK):
             parser.error(f"{binary} is not an executable file")
@@ -182,20 +200,23 @@ def main():
     print(f"Artifacts: {root}", flush=True)
     client = build_client(root)
     results = []
-    for layout in ["columns", "scripted"]:
+    for layout in args.layouts:
         for round_index in range(args.rounds):
-            for step, name in enumerate(["baseline", "candidate", "candidate", "baseline"]):
+            order = ["baseline", "candidate", "candidate", "baseline"] if args.baseline else ["candidate"]
+            for step, name in enumerate(order):
                 target = root / f"{layout}-{round_index}-{step}-{name}"
                 result = run(binaries[name], client, target, layout, args.windows,
                              args.workspaces, args.requests, args.operation)
                 results.append({"name": name, **result})
                 print(f"{layout} {name}: {result['relayout_ns_per_call'] / 1000:.2f} us/call", flush=True)
     summary = {}
-    for layout in ["columns", "scripted"]:
+    for layout in args.layouts:
         costs = {name: statistics.mean(r["relayout_ns_per_call"] for r in results
                                       if r["name"] == name and r["layout"] == layout)
                  for name in binaries}
-        summary[layout] = {**costs, "reduction_percent": 100 * (1 - costs["candidate"] / costs["baseline"])}
+        summary[layout] = dict(costs)
+        if args.baseline:
+            summary[layout]["reduction_percent"] = 100 * (1 - costs["candidate"] / costs["baseline"])
     hashes = {name: hashlib.sha256(binary.read_bytes()).hexdigest() for name, binary in binaries.items()}
     environment = {"platform": platform.platform(), "python": platform.python_version(),
                    "cpu_affinity": sorted(os.sched_getaffinity(0))}

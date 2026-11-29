@@ -222,6 +222,7 @@ millihertz.
   "app_id": "foot",
   "is_focused": true,
   "is_floating": false,
+  "is_layout_managed": true,
   "is_minimized": false,
   "fullscreen": null,
   "output": "eDP-1",
@@ -235,7 +236,8 @@ millihertz.
 | `title` | string or null | Client title. |
 | `app_id` | string or null | Client app id. |
 | `is_focused` | bool | Whether the window holds keyboard focus. |
-| `is_floating` | bool | Whether the window floats above the layout. |
+| `is_floating` | bool | Whether the window uses floating geometry and interactions. True for floating-layout participants and independent floating windows; independent of fullscreen. |
+| `is_layout_managed` | bool, or absent | Whether the window participates in its workspace layout. Current compositors always send a bool. Older compositors omit this field; infer `!is_floating` in that case. |
 | `is_minimized` | bool | Whether the window is minimized. It keeps its `workspace` and `is_floating`, but the layout does not place it and it is not drawn. Omitted by older compositors, so treat a missing field as `false`. |
 | `fullscreen` | `"Fullscreen"`, `"Windowed"` or null | Fullscreen mode. `"Windowed"` means the client believes it is fullscreen while the layout still places it. |
 | `output` | string or null | Output the window is on. |
@@ -250,7 +252,8 @@ millihertz.
   "is_active": true,
   "is_focused": true,
   "active_window_id": 3,
-  "layout": "columns"
+  "layout": "columns",
+  "layout_kind": "tiling"
 }
 ```
 
@@ -262,9 +265,17 @@ millihertz.
 | `is_focused` | bool | Whether it is the active workspace of the focused output. |
 | `active_window_id` | integer or null | Window the workspace would focus when entered. |
 | `layout` | string | Layout arranging this workspace. |
+| `layout_kind` | `"tiling"` or `"floating"` | Layout's geometry, interaction and error-fallback category. Absent on older compositors; default to `"tiling"`. |
 
 Workspaces have no stable ids. Identify one by output name and 1-based index.
 Moving workspaces changes indices.
+
+A floating-layout participant has `is_floating: true` and
+`is_layout_managed: true`. An independent floating window has `is_floating: true`
+and `is_layout_managed: false`; `ToggleFloating` switches between these states
+without changing the workspace's `layout_kind`. A tiling participant has
+`is_floating: false` and `is_layout_managed: true`. Minimized windows retain
+membership and report category changes on configuration reload too.
 
 ### `XwaylandStatus`
 
@@ -581,13 +592,13 @@ after a client has missed events.
 | --- | --- | --- |
 | `WorkspacesChanged` | `{"workspaces":[Workspace,...]}` | Full workspace state. Sent at stream start, when the stack shape changes, or when active/focused workspaces change. |
 | `WorkspaceActiveWindowChanged` | `{"output":"eDP-1","index":1,"active_window_id":3}` | The window a workspace would focus changed. |
-| `WindowsChanged` | `{"windows":[Window,...]}` | Full window state. Sent as part of the opening snapshot; later changes use the per-window events below. |
+| `WindowsChanged` | `{"windows":[Window,...]}` | Full window state. Sent in the opening snapshot and after changes whose window order cannot be reproduced by the per-window events below. |
 | `WindowOpenedOrChanged` | `{"window":Window}` | A window mapped or a non-focus property changed (title, app id, output, workspace, floating/fullscreen/minimized flags, ...). |
 | `WindowClosed` | `{"id":3}` | A window disappeared. |
 | `WindowFocusChanged` | `{"id":3}` or `{"id":null}` | Keyboard focus moved, or was cleared. |
-| `FloatingChanged` | `{"id":3,"floating":true}` | A window started or stopped floating. |
+| `FloatingChanged` | `{"id":3,"floating":true}` | A window started or stopped using floating geometry and interactions, including layout-category changes. |
 | `FullscreenChanged` | `{"id":3,"fullscreen":"Fullscreen"}` or `{"id":3,"fullscreen":null}` | Fullscreen mode changed; `null` means windowed. |
-| `LayoutChanged` | `{"output":"eDP-1","workspace_index":1,"name":"dwindle"}` | A workspace switched layouts. Both `output` and `workspace_index` may be `null` in the type; the compositor currently sends both when known. |
+| `LayoutChanged` | `{"output":"eDP-1","workspace_index":1,"name":"free","kind":"floating"}` | A workspace switched layouts, or a reload changed the category under the same name. Default a missing `kind` to `"tiling"`. Both `output` and `workspace_index` may be `null` in the type; the compositor currently sends both when known. |
 | `OutputsChanged` | `{"outputs":[Output,...]}` | Full output state. Sent as part of the opening snapshot; later changes use `OutputAdded`, `OutputRemoved` and `OutputChanged`. |
 | `OutputAdded` | `{"output":Output}` | An output appeared. |
 | `OutputRemoved` | `{"name":"eDP-1"}` | An output disappeared. |
@@ -597,6 +608,15 @@ after a client has missed events.
 `WindowOpenedOrChanged` excludes the focus flag. A focus change is a separate
 `WindowFocusChanged`; a window that starts floating also produces
 `FloatingChanged`, and a fullscreen change also produces `FullscreenChanged`.
+Changing only layout participation inside a floating layout produces
+`WindowOpenedOrChanged` with the new `is_layout_managed`, without a redundant
+`FloatingChanged`. Applying `LayoutChanged` updates both `layout` and
+`layout_kind`. Initial snapshots and subsequent diffs carry the same fields.
+Per-window updates retain existing array positions and append new windows. When
+the compositor's list order changes in another way, it sends `WindowsChanged`
+after the narrow events so the replica also reproduces that order. This list is
+workspace participant order followed by independent floating windows; it does
+not expose focus-driven stacking within a floating layout.
 Minimizing and restoring a window have no dedicated event: they arrive as
 `WindowOpenedOrChanged` with `is_minimized` set. Consumers that need a coherent
 view of one object should use the event for that object rather than assuming

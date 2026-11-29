@@ -88,6 +88,7 @@ pub fn workspaces(state: &State) -> Vec<Workspace> {
                     if is_focused { focused_window } else { None },
                 ),
                 layout: snapshot.layout,
+                layout_kind: snapshot.layout_kind,
             });
         }
     }
@@ -123,7 +124,7 @@ fn active_window(
         .find(|id| return visible(id));
 }
 
-/// The managed windows, back to front per output.
+/// Managed windows in workspace/participant order, then independent floats.
 pub fn windows(state: &State) -> Vec<Window> {
     let focused = crate::core::layout::focused_id(state);
     let mut windows = Vec::new();
@@ -162,6 +163,7 @@ fn window(state: &State, id: u64, focused: Option<u64>) -> Option<Window> {
         app_id: snapshot.app_id,
         is_focused: focused == Some(id),
         is_floating: !snapshot.tiled,
+        is_layout_managed: Some(snapshot.layout_managed),
         is_minimized: snapshot.minimized,
         fullscreen: snapshot.fullscreen.map(fullscreen_of),
         output: snapshot.output.map(|output| return output.name()),
@@ -304,11 +306,12 @@ fn diff_workspaces(known: &[Workspace], live: &[Workspace], events: &mut Vec<Eve
         let Some(output) = workspace.output.clone() else {
             continue;
         };
-        if previous.layout != workspace.layout {
+        if previous.layout != workspace.layout || previous.layout_kind != workspace.layout_kind {
             events.push(Event::LayoutChanged {
                 output: Some(output.clone()),
                 workspace_index: Some(workspace.index),
                 name: workspace.layout.clone(),
+                kind: workspace.layout_kind,
             });
         }
         if previous.active_window_id != workspace.active_window_id {
@@ -369,6 +372,32 @@ fn diff_windows(known: &[Window], live: &[Window], events: &mut Vec<Event>) {
             });
         }
     }
+
+    if !known
+        .iter()
+        .map(|window| return window.id)
+        .eq(live.iter().map(|window| return window.id))
+    {
+        // Per-window events retain existing positions and append new ids. A
+        // membership/order change can need a snapshot to reproduce the live
+        // sequence; keep the established narrow event order before that repair.
+        let replayed = known
+            .iter()
+            .filter(|previous| {
+                return live.iter().any(|window| return window.id == previous.id);
+            })
+            .chain(live.iter().filter(|window| {
+                return !known.iter().any(|previous| return previous.id == window.id);
+            }));
+        if !replayed
+            .map(|window| return window.id)
+            .eq(live.iter().map(|window| return window.id))
+        {
+            events.push(Event::WindowsChanged {
+                windows: live.to_vec(),
+            });
+        }
+    }
 }
 
 /// Every field of a window except the focus flag.
@@ -377,6 +406,7 @@ fn same_window(a: &Window, b: &Window) -> bool {
         && a.title == b.title
         && a.app_id == b.app_id
         && a.is_floating == b.is_floating
+        && a.is_layout_managed == b.is_layout_managed
         && a.is_minimized == b.is_minimized
         && a.fullscreen == b.fullscreen
         && a.output == b.output

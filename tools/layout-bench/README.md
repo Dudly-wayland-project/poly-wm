@@ -15,12 +15,30 @@ client from `tools/ipc-smoke` and supports 2–128 windows. Try eight workspaces
 and 128 windows as a second workload. Each process uses a private runtime
 directory, disables animation and XWayland, and terminates after the run.
 
-Both native columns and a script returning every tiled window are measured.
+By default, native columns and a script returning every layout participant are measured.
 Each ABBA round runs baseline, candidate, candidate, baseline in fresh processes.
 After mapping and distributing windows, the runner warms 128 repeated
 `LayoutSwitch` requests, then repeats the same request for the measurement.
 It checks window/workspace membership and the exact relayout sample count.
 There is no event-stream subscriber.
+
+Select workloads with `--layouts columns scripted floating floating-partial
+floating-empty`. The floating workloads return, respectively, every
+participant's saved geometry, every other participant's geometry, or no
+rectangles. The runner checks their category and layout membership before
+measurement. Baselines must support the selected layouts: a binary from before
+floating categories existed cannot serve as a floating-layout baseline.
+For standalone costs of new layouts, omit `--baseline`:
+
+```sh
+python3 tools/layout-bench/bench.py --candidate target/release/poly \
+  --layouts floating floating-partial floating-empty \
+  --windows 128 --workspaces 8 --requests 4000 --rounds 4
+```
+
+Standalone runs use one candidate process per layout and round and report raw
+costs, without claiming an improvement. Full before/after metrics and the exact
+sample-count assertions are preserved in both modes.
 
 Add `--operation move-window` to warm and measure repeated `MoveWindowRight`
 actions instead. This exercises tiled-order changes and incremental Space

@@ -1,11 +1,11 @@
 //! Geometry and script-context regressions for the allocation-light paths.
 
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use smithay::reexports::wayland_server::Display;
 
 use super::*;
+pub(super) use crate::core::test_support::load_programs;
 use crate::core::test_support::{headless, mapped_window};
 
 pub(super) fn map_windows(
@@ -21,29 +21,6 @@ pub(super) fn map_windows(
         ids.push(state.core.layout.by_window(&window).unwrap().id);
     }
     return (peers, ids);
-}
-
-pub(super) fn load_programs(source: &str) -> LayoutPrograms {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::path::Path::new("/tmp/opencode");
-    let base = if base.is_dir() {
-        base.to_path_buf()
-    } else {
-        std::env::temp_dir()
-    };
-    let directory = base.join(format!(
-        "poly-layout-test-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let path = directory.join("config.js");
-    std::fs::write(&path, source).unwrap();
-    let loaded = poly_config::load_file(&path);
-    std::fs::remove_file(path).unwrap();
-    std::fs::remove_dir(directory).unwrap();
-    loaded.config.unwrap();
-    return loaded.layout_programs.unwrap();
 }
 
 fn arrange(state: &mut State) -> HashMap<u64, Rectangle<i32, Logical>> {

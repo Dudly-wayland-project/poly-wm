@@ -129,6 +129,17 @@ impl MoveGrab {
 
     /// Apply the current offset to the window.
     fn update(&mut self, state: &mut State) {
+        if state
+            .core
+            .layout
+            .by_window(&self.window)
+            .is_none_or(|managed| {
+                return managed.fullscreen.is_some() || managed.minimized;
+            })
+        {
+            self.mode = MoveMode::Ignore;
+            return;
+        }
         if !self.started {
             let threshold = state.core.config.window_drag.threshold;
             if self.delta.x.abs() < threshold && self.delta.y.abs() < threshold {
@@ -212,6 +223,16 @@ impl MoveGrab {
 
     /// Put the window back where the drag started (Escape).
     fn restore(&mut self, state: &mut State) {
+        if state
+            .core
+            .layout
+            .by_window(&self.window)
+            .is_none_or(|managed| {
+                return managed.fullscreen.is_some() || managed.minimized;
+            })
+        {
+            return;
+        }
         match &self.mode {
             MoveMode::Floating { output } => {
                 LayoutManager::move_floating(

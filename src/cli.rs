@@ -679,6 +679,9 @@ fn print_workspaces(workspaces: &[poly_ipc::Workspace]) {
         if workspace.is_focused {
             flags.push("focused");
         }
+        if workspace.layout_kind == poly_ipc::LayoutKind::Floating {
+            flags.push("floating");
+        }
         let flags = match flags.is_empty() {
             true => String::new(),
             false => format!(" ({})", flags.join(", ")),
@@ -705,6 +708,9 @@ fn print_windows(windows: &[poly_ipc::Window]) {
         }
         if window.is_floating {
             flags.push_str(" floating");
+            if window.is_layout_managed == Some(true) {
+                flags.push_str(" layout-managed");
+            }
         }
         match window.fullscreen {
             Some(poly_ipc::FullscreenMode::Fullscreen) => flags.push_str(" fullscreen"),
@@ -772,10 +778,13 @@ fn event_text(event: &poly_ipc::Event) -> String {
             output,
             workspace_index,
             name,
+            kind,
         } => match (output, workspace_index) {
-            (Some(output), Some(index)) => format!("workspace {output}:{index} now uses {name}"),
-            (Some(output), None) => format!("output {output:?} now uses {name}"),
-            (None, _) => format!("the layout is now {name}"),
+            (Some(output), Some(index)) => {
+                format!("workspace {output}:{index} now uses {name} ({kind:?})")
+            }
+            (Some(output), None) => format!("output {output:?} now uses {name} ({kind:?})"),
+            (None, _) => format!("the layout is now {name} ({kind:?})"),
         },
         poly_ipc::Event::OutputsChanged { outputs } => {
             format!("outputs changed: {} output(s)", outputs.len())

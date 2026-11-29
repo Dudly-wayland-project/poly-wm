@@ -594,6 +594,8 @@ pub struct WorkspaceSnapshot {
     pub active: bool,
     /// Name of the layout arranging it.
     pub layout: String,
+    /// Interaction and fallback policy of that layout.
+    pub layout_kind: LayoutKind,
     /// The window it remembers, or `None` before anything was focused there.
     pub focus: Option<u64>,
     /// Tiled windows, in layout order.
@@ -621,6 +623,8 @@ pub struct WindowSnapshot {
     pub workspace: Option<usize>,
     /// Whether the window currently uses tiled interactions.
     pub tiled: bool,
+    /// Whether it participates in its workspace's layout.
+    pub layout_managed: bool,
     /// Whether it is minimized.
     pub minimized: bool,
     /// Fullscreen mode, when fullscreen.
@@ -1054,6 +1058,7 @@ impl LayoutManager {
                 index: 0,
                 active: true,
                 layout: self.default_layout.clone(),
+                layout_kind: self.layout_kind(&self.default_layout),
                 focus: None,
                 tiled: Vec::new(),
                 floating: Vec::new(),
@@ -1069,6 +1074,7 @@ impl LayoutManager {
                     index,
                     active: index == layout.active,
                     layout: workspace.layout.clone(),
+                    layout_kind: self.layout_kind(&workspace.layout),
                     focus: workspace.focus,
                     tiled: workspace.tiled.clone(),
                     floating: workspace.floating.clone(),
@@ -1110,6 +1116,7 @@ impl LayoutManager {
             output: managed.output.clone(),
             workspace,
             tiled: managed.is_tiled(),
+            layout_managed: managed.layout_managed,
             minimized: managed.minimized,
             fullscreen: managed.fullscreen,
         });
@@ -1260,7 +1267,7 @@ impl LayoutManager {
         let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
         // Prediction may also adopt windows left behind by a removed output.
         state.core.ipc.invalidation.layout();
-        ensure_all_outputs(&mut state.core.layout, &outputs);
+        ensure_all_outputs(state, &outputs);
         state.core.layout.ensure_output(&output);
         let layout_kind = state
             .core
@@ -1370,7 +1377,7 @@ impl LayoutManager {
             })
         };
         let output_name = output.as_ref().map(|output| return output.name());
-        ensure_all_outputs(&mut state.core.layout, &outputs);
+        ensure_all_outputs(state, &outputs);
         state.core.layout.assign_workspace_ids();
         let id = state.core.layout.next_id;
         state.core.layout.next_id = state.core.layout.next_id.wrapping_add(1).max(1);
@@ -1718,7 +1725,7 @@ impl LayoutManager {
         if outputs.is_empty() {
             return;
         }
-        ensure_all_outputs(&mut state.core.layout, &outputs);
+        ensure_all_outputs(state, &outputs);
         state.core.layout.assign_workspace_ids();
 
         let mut desired: HashMap<u64, Rectangle<i32, Logical>> = HashMap::new();
@@ -2589,6 +2596,10 @@ impl LayoutManager {
             }
             managed.minimized = true;
             managed.animation = None;
+            managed.moving = false;
+            if managed.resize.take().is_some() {
+                send_resize_configure(managed, managed.target_rect.size, false);
+            }
             managed.drag_rect = None;
             managed.drop_preview = None;
             managed.window.clone()
@@ -3229,7 +3240,7 @@ impl LayoutManager {
         let Some(managed) = state.core.layout.windows.get_mut(&id) else {
             return;
         };
-        if managed.fullscreen.is_some() {
+        if managed.fullscreen.is_some() || managed.minimized {
             return;
         }
         trace!(
@@ -3256,7 +3267,7 @@ impl LayoutManager {
         let Some(managed) = state.core.layout.by_window(window) else {
             return false;
         };
-        if managed.is_tiled() || managed.fullscreen.is_some() {
+        if managed.is_tiled() || managed.fullscreen.is_some() || managed.minimized {
             return false;
         }
         let id = managed.id;
@@ -3309,7 +3320,10 @@ impl LayoutManager {
         let Some(managed) = state.core.layout.windows.get_mut(&id) else {
             return;
         };
-        if (!managed.is_tiled() || managed.moving) && managed.fullscreen.is_none() {
+        if (!managed.is_tiled() || managed.moving)
+            && managed.fullscreen.is_none()
+            && !managed.minimized
+        {
             managed.floating_rect = rect;
             managed.target_rect = rect;
             managed.animation = None;
@@ -3367,14 +3381,13 @@ impl LayoutManager {
         pointer: Point<f64, Logical>,
         visual: Rectangle<i32, Logical>,
     ) {
-        let Some(id) = state
-            .core
-            .layout
-            .by_window(window)
-            .map(|managed| return managed.id)
-        else {
+        let Some(managed) = state.core.layout.by_window(window) else {
             return;
         };
+        if managed.fullscreen.is_some() || managed.minimized || managed.drag_rect.is_none() {
+            return;
+        }
+        let id = managed.id;
         let Some((output, _)) = Self::work_area_at(state, pointer) else {
             if let Some(managed) = state.core.layout.windows.get_mut(&id) {
                 managed.drag_rect = Some(visual);
@@ -3436,14 +3449,12 @@ impl LayoutManager {
         else {
             return;
         };
-        let now = Instant::now();
         let Some(managed) = state.core.layout.windows.get_mut(&id) else {
             return;
         };
-        let from = managed
-            .drag_rect
-            .unwrap_or_else(|| return managed.rect_at(now));
-        managed.drag_rect = None;
+        let Some(from) = managed.drag_rect.take() else {
+            return;
+        };
         managed.drop_preview = None;
         managed.animation = None;
         // Leave the window where the user dropped it; `relayout` then animates
@@ -3471,6 +3482,9 @@ impl LayoutManager {
             return;
         };
         if let Some(managed) = state.core.layout.windows.get_mut(&id) {
+            if managed.fullscreen.is_some() || managed.minimized {
+                return;
+            }
             managed.drag_rect = None;
             managed.drop_preview = None;
         }
@@ -3523,6 +3537,7 @@ impl LayoutManager {
             return false;
         };
         if managed.fullscreen.is_some()
+            || managed.minimized
             || managed.is_tiled()
             || managed.drag_rect.is_some()
             || managed.moving
@@ -3574,37 +3589,22 @@ impl LayoutManager {
         else {
             return;
         };
-        let resizing = {
+        {
             let Some(managed) = state.core.layout.windows.get_mut(&id) else {
                 return;
             };
-            if managed.fullscreen.is_some() {
+            if managed.fullscreen.is_some() || managed.minimized {
                 return;
             }
-            match &mut managed.resize {
-                Some(resize) => {
-                    if resize.end_since.is_some() {
-                        return;
-                    }
-                    resize.desired = rect.size;
-                    true
-                }
-                None => {
-                    if managed.is_tiled() {
-                        return;
-                    }
-                    // No grab started one (an internal caller): apply it directly.
-                    managed.floating_rect = rect;
-                    managed.target_rect = rect;
-                    managed.animation = None;
-                    false
-                }
+            // A fullscreen/minimize transition can have ended this resize
+            // before the pointer grab delivers its final frame.
+            let Some(resize) = &mut managed.resize else {
+                return;
+            };
+            if resize.end_since.is_some() {
+                return;
             }
-        };
-        if !resizing {
-            state.core.layout.dirty_space = true;
-            state.core.queue_redraw_all();
-            return;
+            resize.desired = rect.size;
         }
         Self::drive_resize(state, id, false);
     }
@@ -3651,7 +3651,9 @@ impl LayoutManager {
             let Some(managed) = state.core.layout.windows.get_mut(&id) else {
                 return;
             };
-            managed.resize = None;
+            if managed.resize.take().is_none() {
+                return;
+            }
             managed.floating_rect = rect;
             managed.target_rect = rect;
             managed.animation = None;
@@ -3877,8 +3879,9 @@ impl LayoutManager {
                 workspace.floating.retain(|entry| return *entry != id);
             }
         }
+        let area = Self::layout_area(state, &output);
         if let Some(managed) = state.core.layout.windows.get_mut(&id) {
-            managed.assign_output(output.clone());
+            managed.assign_output(output.clone(), area);
         }
         state.core.layout.ensure_output(&output);
         if let Some(layout) = state.core.layout.outputs.get_mut(&output) {
@@ -3974,26 +3977,38 @@ fn workspace_cards(
     return cards;
 }
 
-fn ensure_all_outputs(manager: &mut LayoutManager, outputs: &[smithay::output::Output]) {
+fn ensure_all_outputs(state: &mut State, outputs: &[smithay::output::Output]) {
     for output in outputs {
-        manager.ensure_output(output);
+        state.core.layout.ensure_output(output);
     }
-    let first = outputs.first().cloned();
-    let ids = manager.windows.keys().copied().collect::<Vec<_>>();
+    let Some(first) = outputs.first() else {
+        return;
+    };
+    // Most reflows have no topology change. Only collect displaced windows,
+    // and resolve the receiving work area once there is something to migrate.
+    let ids = state
+        .core
+        .layout
+        .windows
+        .iter()
+        .filter(|(_, window)| {
+            return !window
+                .output
+                .as_ref()
+                .is_some_and(|output| return outputs.contains(output));
+        })
+        .map(|(id, _)| return *id)
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return;
+    }
+    let first_area = LayoutManager::layout_area(state, first);
+    let manager = &mut state.core.layout;
     for id in ids {
         let output = manager
             .windows
             .get(&id)
             .and_then(|window| return window.output.clone());
-        if output
-            .as_ref()
-            .is_some_and(|output| return outputs.contains(output))
-        {
-            continue;
-        }
-        let Some(first) = first.clone() else {
-            continue;
-        };
         let tiled = manager
             .windows
             .get(&id)
@@ -4016,17 +4031,16 @@ fn ensure_all_outputs(manager: &mut LayoutManager, outputs: &[smithay::output::O
             }
         }
         if let Some(window) = manager.windows.get_mut(&id) {
-            window.assign_output(first.clone());
+            window.assign_output(first.clone(), first_area);
         }
-        manager.ensure_output(&first);
-        if let Some(layout) = manager.outputs.get_mut(&first) {
+        if let Some(layout) = manager.outputs.get_mut(first) {
             if tiled {
                 layout.ws_mut().tiled.push(id);
             } else {
                 layout.ws_mut().floating.push(id);
             }
         }
-        let kind = manager.layout_kind(manager.layout_name(&first).unwrap_or("columns"));
+        let kind = manager.layout_kind(manager.layout_name(first).unwrap_or("columns"));
         if let Some(window) = manager.windows.get_mut(&id) {
             window.layout_kind = kind;
         }
@@ -4299,7 +4313,11 @@ fn apply_targets(state: &mut State, targets: HashMap<u64, Rectangle<i32, Logical
 }
 
 impl ManagedWindow {
-    fn assign_output(&mut self, output: smithay::output::Output) {
+    fn assign_output(
+        &mut self,
+        output: smithay::output::Output,
+        area: Option<Rectangle<i32, Logical>>,
+    ) {
         // Saved free geometry uses global logical coordinates. Outside an
         // active pointer move, preserve its offset within the receiving output
         // rather than leaving it on a disconnected monitor.
@@ -4310,6 +4328,16 @@ impl ManagedWindow {
                 .filter(|previous| return **previous != output)
             {
                 self.floating_rect.loc += output.current_location() - previous.current_location();
+                if let Some(area) = area {
+                    // A receiving monitor can be smaller. Keep the restore
+                    // rectangle reachable, including while fullscreen/tiled.
+                    let max_x =
+                        (area.loc.x + area.size.w - self.floating_rect.size.w).max(area.loc.x);
+                    let max_y =
+                        (area.loc.y + area.size.h - self.floating_rect.size.h).max(area.loc.y);
+                    self.floating_rect.loc.x = self.floating_rect.loc.x.clamp(area.loc.x, max_x);
+                    self.floating_rect.loc.y = self.floating_rect.loc.y.clamp(area.loc.y, max_y);
+                }
             }
         }
         self.output = Some(output);

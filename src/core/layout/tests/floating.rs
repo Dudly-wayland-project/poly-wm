@@ -7,6 +7,36 @@ use crate::core::test_support::{headless, mapped_window};
 
 const FREE: &str = r#"layout("free", {kind: "floating", arrange: ctx => ({})});"#;
 
+#[test]
+fn documented_free_layout_cascades_once_then_preserves_manual_geometry() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 3);
+    let output = select(
+        &mut state,
+        include_str!("../../../../docs/examples/floating.js"),
+        "free",
+    );
+    let area = LayoutManager::layout_area(&state, &output).unwrap();
+    for id in &ids {
+        let window = state.core.layout.windows[id].window.clone();
+        LayoutManager::move_floating(&mut state, &window, super::area(100, 100, 300, 200));
+    }
+    LayoutManager::run_layout_action(&mut state, "cascade", &[]);
+    for (index, id) in ids.iter().enumerate() {
+        let offset = i32::try_from(index).unwrap() * 32;
+        assert_eq!(
+            target(&state, *id),
+            super::area(area.loc.x + offset, area.loc.y + offset, 300, 200)
+        );
+    }
+    let window = state.core.layout.windows[&ids[0]].window.clone();
+    let chosen = super::area(101, 123, 300, 200);
+    LayoutManager::move_floating(&mut state, &window, chosen);
+    LayoutManager::relayout(&mut state);
+    assert_eq!(target(&state, ids[0]), chosen);
+    assert_eq!(sync_space(&mut state), 0);
+}
+
 fn select(state: &mut State, source: &str, name: &str) -> smithay::output::Output {
     state.core.layout.programs = Some(load_programs(source));
     state.core.layout.animations.enable = false;
@@ -179,7 +209,7 @@ fn floating_context_uses_saved_geometry_after_a_tiling_round_trip() {
     let output = select(
         &mut state,
         r#"layout("free", {kind:"floating", arrange(ctx) {
-        return Object.fromEntries(ctx.windows.map(w => [w.id, w.rect]));
+        return Object.fromEntries(ctx.windows.map(w => [w.id, w.geometry]));
     }});"#,
         "free",
     );
@@ -189,6 +219,7 @@ fn floating_context_uses_saved_geometry_after_a_tiling_round_trip() {
     LayoutManager::set_layout_on(&mut state, &output, None, "columns").unwrap();
     LayoutManager::set_layout_on(&mut state, &output, None, "free").unwrap();
     assert_eq!(target(&state, ids[0]), chosen);
+    assert!(state.core.layout.warned.is_empty());
 }
 
 #[test]
@@ -424,4 +455,189 @@ fn removed_output_migrates_free_geometry_and_keeps_logical_membership() {
     assert!(!state.core.layout.windows[&ids[0]].is_tiled());
     assert!(state.core.layout.windows[&ids[0]].layout_managed);
     assert!(state.core.layout.outputs[&second].ws().tiled.is_empty());
+}
+
+#[test]
+fn removed_large_output_keeps_free_restore_geometry_on_the_smaller_receiver() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let first = select(&mut state, FREE, "free");
+    let second = second_output(&mut state);
+    LayoutManager::set_layout_on(&mut state, &second, None, "free").unwrap();
+    first.change_current_state(
+        Some(smithay::output::Mode {
+            size: (4000, 2400).into(),
+            refresh: 60_000,
+        }),
+        None,
+        None,
+        None,
+    );
+    let window = state.core.layout.windows[&ids[0]].window.clone();
+    LayoutManager::move_floating(&mut state, &window, area(3600, 2000, 300, 200));
+    LayoutManager::focus_window_id(&mut state, ids[0]);
+    LayoutManager::toggle_fullscreen(&mut state);
+    state.core.space.unmap_output(&first);
+    LayoutManager::relayout_dirty(&mut state);
+    let area = LayoutManager::layout_area(&state, &second).unwrap();
+    let saved = state.core.layout.windows[&ids[0]].floating_rect;
+    assert!(area.contains_rect(saved));
+    LayoutManager::toggle_fullscreen(&mut state);
+    assert_eq!(target(&state, ids[0]), saved);
+}
+
+#[test]
+fn resize_completion_and_timeout_retile_after_a_category_switch() {
+    for timeout in [false, true] {
+        let (_event_loop, mut display, mut state) = headless();
+        let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+        let output = select(&mut state, FREE, "free");
+        let window = state.core.layout.windows[&ids[0]].window.clone();
+        let size = if timeout {
+            (333, 222).into()
+        } else {
+            committed_size(&window)
+        };
+        let original = Rectangle::new((101, 111).into(), size);
+        LayoutManager::move_floating(&mut state, &window, original);
+        assert!(LayoutManager::begin_resize(
+            &mut state,
+            &window,
+            original,
+            ResizeAnchor {
+                fixed_right: false,
+                fixed_bottom: false
+            }
+        ));
+        LayoutManager::set_layout_on(&mut state, &output, None, "columns").unwrap();
+        LayoutManager::end_resize(&mut state, &window);
+        if timeout {
+            state
+                .core
+                .layout
+                .windows
+                .get_mut(&ids[0])
+                .unwrap()
+                .resize
+                .as_mut()
+                .unwrap()
+                .end_since = Some(Instant::now() - RESIZE_END_TIMEOUT);
+            LayoutManager::tick(&mut state);
+        }
+        assert!(state.core.layout.windows[&ids[0]].resize.is_none());
+        assert_eq!(
+            target(&state, ids[0]),
+            LayoutManager::layout_area(&state, &output).unwrap()
+        );
+        assert_eq!(state.core.layout.windows[&ids[0]].floating_rect, original);
+    }
+}
+
+#[test]
+fn fullscreen_interrupts_grabs_without_stale_events_overwriting_restore_geometry() {
+    for mode in ["move", "resize", "reorder"] {
+        let (_event_loop, mut display, mut state) = headless();
+        let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+        let output = select(&mut state, FREE, "free");
+        let window = state.core.layout.windows[&ids[0]].window.clone();
+        let saved = area(61, 79, 333, 222);
+        LayoutManager::move_floating(&mut state, &window, saved);
+        LayoutManager::focus_window_id(&mut state, ids[0]);
+        let slot = if mode == "reorder" {
+            LayoutManager::set_layout_on(&mut state, &output, None, "columns").unwrap();
+            let slot = LayoutManager::tiled_slot(&state, &window).unwrap();
+            assert!(LayoutManager::begin_tiled_reorder(&mut state, &window));
+            Some(slot)
+        } else {
+            if mode == "move" {
+                assert!(LayoutManager::begin_floating_move(&mut state, &window));
+            } else {
+                assert!(LayoutManager::begin_resize(
+                    &mut state,
+                    &window,
+                    saved,
+                    ResizeAnchor {
+                        fixed_right: false,
+                        fixed_bottom: false
+                    }
+                ));
+            }
+            None
+        };
+        LayoutManager::toggle_fullscreen(&mut state);
+        let fullscreen = target(&state, ids[0]);
+        let stale = area(100, 100, 444, 333);
+        LayoutManager::move_floating(&mut state, &window, stale);
+        LayoutManager::resize_floating(&mut state, &window, stale);
+        LayoutManager::cancel_resize(&mut state, &window, stale);
+        LayoutManager::update_tiled_reorder(&mut state, &window, (150.0, 150.0).into(), stale);
+        LayoutManager::finish_tiled_reorder(&mut state, &window);
+        if let Some(slot) = slot {
+            LayoutManager::cancel_tiled_reorder(&mut state, &window, &slot);
+        }
+        LayoutManager::finish_floating_move(&mut state, &window);
+        assert_eq!(target(&state, ids[0]), fullscreen);
+        let managed = &state.core.layout.windows[&ids[0]];
+        assert_eq!(managed.fullscreen, Some(FullscreenMode::Fullscreen));
+        assert_eq!(managed.floating_rect, saved);
+        assert!(!managed.moving && managed.resize.is_none() && managed.drag_rect.is_none());
+        LayoutManager::toggle_fullscreen(&mut state);
+        LayoutManager::set_layout_on(&mut state, &output, None, "free").unwrap();
+        assert_eq!(target(&state, ids[0]), saved);
+    }
+}
+
+#[test]
+fn minimizing_interrupts_grabs_without_stale_events_overwriting_free_geometry() {
+    for mode in ["move", "resize", "reorder"] {
+        let (_event_loop, mut display, mut state) = headless();
+        let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+        let output = select(&mut state, FREE, "free");
+        let window = state.core.layout.windows[&ids[0]].window.clone();
+        let saved = area(61, 79, 333, 222);
+        LayoutManager::move_floating(&mut state, &window, saved);
+        if mode == "reorder" {
+            LayoutManager::set_layout_on(&mut state, &output, None, "columns").unwrap();
+            assert!(LayoutManager::begin_tiled_reorder(&mut state, &window));
+        } else if mode == "move" {
+            assert!(LayoutManager::begin_floating_move(&mut state, &window));
+        } else {
+            assert!(LayoutManager::begin_resize(
+                &mut state,
+                &window,
+                saved,
+                ResizeAnchor {
+                    fixed_right: false,
+                    fixed_bottom: false
+                }
+            ));
+        }
+        LayoutManager::minimize_window(&mut state, ids[0]);
+        let hidden = target(&state, ids[0]);
+        let stale = area(100, 100, 444, 333);
+        LayoutManager::move_floating(&mut state, &window, stale);
+        LayoutManager::resize_floating(&mut state, &window, stale);
+        LayoutManager::cancel_resize(&mut state, &window, stale);
+        LayoutManager::update_tiled_reorder(&mut state, &window, (150.0, 150.0).into(), stale);
+        LayoutManager::finish_tiled_reorder(&mut state, &window);
+        LayoutManager::finish_floating_move(&mut state, &window);
+        assert_eq!(target(&state, ids[0]), hidden);
+        let managed = &state.core.layout.windows[&ids[0]];
+        assert_eq!(managed.floating_rect, saved);
+        assert!(!managed.moving && managed.resize.is_none() && managed.drag_rect.is_none());
+        assert!(!LayoutManager::begin_floating_move(&mut state, &window));
+        assert!(!LayoutManager::begin_resize(
+            &mut state,
+            &window,
+            stale,
+            ResizeAnchor {
+                fixed_right: false,
+                fixed_bottom: false
+            }
+        ));
+        LayoutManager::restore_window(&mut state, ids[0]);
+        LayoutManager::set_layout_on(&mut state, &output, None, "free").unwrap();
+        LayoutManager::resize_floating(&mut state, &window, stale);
+        assert_eq!(target(&state, ids[0]), saved);
+    }
 }

@@ -72,6 +72,8 @@ class Stream:
                 if workspace["output"] == value["output"] and workspace["index"] == index:
                     field = "active_window_id" if name == "WorkspaceActiveWindowChanged" else "layout"
                     workspace[field] = value["active_window_id" if name == "WorkspaceActiveWindowChanged" else "name"]
+                    if name == "LayoutChanged":
+                        workspace["layout_kind"] = value.get("kind", "tiling")
         elif name in ["OutputAdded", "OutputChanged"]:
             self.state["outputs"][value["output"]["name"]] = value["output"]
         elif name == "OutputRemoved":
@@ -103,6 +105,8 @@ def main():
     parser.add_argument("--poly", type=Path, default=repo / "target/debug/poly")
     parser.add_argument("--windows", type=int, default=2, choices=range(2, 33), metavar="2..32")
     parser.add_argument("--cost-only", action="store_true", help="measure unchanged subscribed refreshes using P0 Metrics")
+    parser.add_argument("--cost-layout", choices=["columns", "floating"], default="columns",
+                        help="layout used by --cost-only (default: columns)")
     parser.add_argument("--requests", type=int, default=2000, help="Version requests in --cost-only mode (default: 2000)")
     parser.add_argument("--artifacts-dir", type=Path)
     args = parser.parse_args()
@@ -136,8 +140,12 @@ layout("ipc-smoke", ctx => {
   for (const window of ctx.windows) result[window.id] = ctx.output.work_area;
   return result;
 });
+layout("free-smoke", {kind: "floating", arrange: ctx => ({})});
 output("headless", {scale: 1, position: {x: 0, y: 0}});
 ''')
+    if args.cost_only and args.cost_layout == "floating":
+        with config.open("a") as file:
+            file.write('default_layout("free-smoke");\n')
     env = dict(os.environ)
     for key in ["POLY_SOCKET", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]:
         env.pop(key, None)
@@ -182,7 +190,8 @@ output("headless", {scale: 1, position: {x: 0, y: 0}});
                             "outputs": request("Outputs")["Outputs"]}
                     for stream, events in zip(streams, collected):
                         events.extend(stream.drain())
-                    if all(stream.state == live for stream in streams):
+                    if all(stream.state == live and list(stream.state["windows"]) == list(live["windows"])
+                           for stream in streams):
                         results[label] = {"events": collected, "state": copy.deepcopy(live)}
                         print(f"PASS {label}", flush=True)
                         return live
@@ -205,6 +214,20 @@ output("headless", {scale: 1, position: {x: 0, y: 0}});
                 client.stdin.write(value + "\n")
                 client.stdin.flush()
                 client_line("done")
+
+            def unchanged(label):
+                before = request("Metrics")["Metrics"]
+                offset = (root / "poly.log").stat().st_size
+                for _ in range(256):
+                    request("Version")
+                for _ in range(64):
+                    command("1 commit")
+                check(label)
+                after = request("Metrics")["Metrics"]
+                trace = (root / "poly.log").read_bytes()[offset:].decode()
+                rebuilds = trace.count("refreshing IPC snapshots")
+                assert rebuilds == 0, f"{label}: unchanged state rebuilt {rebuilds} snapshots"
+                results[label + "-cost"] = {"snapshot_batches": rebuilds, "before": before, "after": after}
 
             streams.append(Stream(ipc))
             check("initial-snapshot")
@@ -239,6 +262,7 @@ output("headless", {scale: 1, position: {x: 0, y: 0}});
                 total_ns = last_phase["total_ns"] - first_phase["total_ns"]
                 assert samples > 0
                 cost = {"binary": str(args.poly.resolve()), "windows": args.windows,
+                        "layout": args.cost_layout,
                         "subscribers": len(streams), "requests": args.requests, "samples": samples,
                         "ipc_total_ns": total_ns, "ipc_ns_per_refresh": total_ns / samples}
                 results["cost"] = {**cost, "before": before, "after": after}
@@ -282,6 +306,42 @@ output("headless", {scale: 1, position: {x: 0, y: 0}});
             assert next(workspace for workspace in live["workspaces"] if workspace["is_focused"])["layout"] == "ipc-smoke"
             assert all(any("LayoutChanged" in event for event in events)
                        for events in results["scripted-layout"]["events"])
+            request({"Action": {"FocusWindow": {"id": first}}})
+            request({"Action": {"MoveWindowToWorkspace": {"index": 2}}})
+            request({"Action": "ToggleFloating"})
+            assert check("reattached-to-layout")["windows"][first]["is_layout_managed"]
+            request({"LayoutSwitch": {"output": "headless", "name": "free-smoke"}})
+            live = check("floating-layout")
+            assert live["windows"][first]["is_floating"]
+            assert live["windows"][first]["is_layout_managed"]
+            assert next(w for w in live["workspaces"] if w["is_focused"])["layout_kind"] == "floating"
+            for managed in [False, True]:
+                request({"Action": "ToggleFloating"})
+                label = f"free-layout-managed-{managed}"
+                window = check(label)["windows"][first]
+                assert window["is_floating"] and window["is_layout_managed"] == managed
+                assert all(any("WindowOpenedOrChanged" in event for event in events)
+                           for events in results[label]["events"])
+                assert all(not any("FloatingChanged" in event for event in events)
+                           for events in results[label]["events"])
+            request({"Action": {"MinimizeWindow": {"id": first}}})
+            check("free-layout-minimized")
+            original = config.read_text()
+            for kind in ["tiling", "floating"]:
+                config.write_text(original.replace('kind: "floating"', f'kind: "{kind}"'))
+                request("ReloadConfig")
+                label = f"reload-same-layout-{kind}"
+                live = check(label)
+                window = live["windows"][first]
+                assert window["is_minimized"] and window["is_layout_managed"]
+                assert window["is_floating"] == (kind == "floating")
+                assert all(any(event.get("LayoutChanged", {}).get("kind") == kind for event in events)
+                           for events in results[label]["events"])
+            request({"Action": {"RestoreWindow": {"id": first}}})
+            check("free-layout-restored")
+            streams.append(Stream(ipc))
+            check("floating-layout-new-subscriber")
+            unchanged("unchanged-floating-dispatches")
             request({"LayoutSwitch": {"output": "headless", "name": "columns"}})
             check("builtin-layout")
             request({"OutputConfig": {"output": "headless", "action": {"Scale": 1.5}}})
@@ -298,18 +358,7 @@ output("headless", {scale: 1, position: {x: 0, y: 0}});
             assert len(live["windows"]) == args.windows
             assert first not in live["windows"]
 
-            before = request("Metrics")["Metrics"]
-            offset = (root / "poly.log").stat().st_size
-            for _ in range(256):
-                request("Version")
-            for _ in range(64):
-                command("1 commit")
-            check("unchanged-dispatches")
-            after = request("Metrics")["Metrics"]
-            trace = (root / "poly.log").read_bytes()[offset:].decode()
-            rebuilds = trace.count("refreshing IPC snapshots")
-            assert rebuilds == 0, f"unchanged state rebuilt {rebuilds} snapshots"
-            results["unchanged-cost"] = {"snapshot_batches": rebuilds, "before": before, "after": after}
+            unchanged("unchanged-dispatches")
             for stream in streams:
                 stream.socket.close()
             streams.clear()

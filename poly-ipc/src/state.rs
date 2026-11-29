@@ -126,6 +126,7 @@ impl EventStreamStatePart for WorkspacesState {
                 output,
                 workspace_index,
                 name,
+                kind,
             } => {
                 for workspace in &mut self.workspaces {
                     let on_output = match &output {
@@ -138,6 +139,7 @@ impl EventStreamStatePart for WorkspacesState {
                     };
                     if on_output && at_index {
                         workspace.layout = name.clone();
+                        workspace.layout_kind = kind;
                     }
                 }
             }
@@ -150,7 +152,8 @@ impl EventStreamStatePart for WorkspacesState {
 /// [`EventStreamState::windows`].
 #[derive(Debug, Default, Clone)]
 pub struct WindowsState {
-    /// Every managed window, back to front per output.
+    /// Every managed window in compositor list order, grouped by workspace.
+    /// This is logical participant order, not the floating layout's visual stack.
     pub windows: Vec<Window>,
 }
 
@@ -285,7 +288,7 @@ impl EventStreamStatePart for ConfigState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FullscreenMode;
+    use crate::{FullscreenMode, LayoutKind};
 
     fn workspace(index: usize, output: &str, active: bool) -> Workspace {
         return Workspace {
@@ -295,6 +298,7 @@ mod tests {
             is_focused: active,
             active_window_id: None,
             layout: "columns".into(),
+            layout_kind: LayoutKind::Tiling,
         };
     }
 
@@ -305,6 +309,7 @@ mod tests {
             app_id: None,
             is_focused: false,
             is_floating: false,
+            is_layout_managed: Some(true),
             is_minimized: false,
             fullscreen: None,
             output: Some("winit".into()),
@@ -389,6 +394,7 @@ mod tests {
             output: Some("gone".into()),
             workspace_index: Some(3),
             name: "dwindle".into(),
+            kind: LayoutKind::Tiling,
         });
         assert!(state.windows.windows.is_empty());
         assert!(state.workspaces.workspaces.is_empty());
@@ -414,6 +420,7 @@ mod tests {
             output: Some("winit".into()),
             workspace_index: Some(2),
             name: "dwindle".into(),
+            kind: LayoutKind::Tiling,
         });
         assert_eq!(state.workspace("winit", 1).unwrap().layout, "columns");
         assert_eq!(state.workspace("winit", 2).unwrap().layout, "dwindle");
@@ -423,9 +430,56 @@ mod tests {
             output: Some("winit".into()),
             workspace_index: None,
             name: "grid".into(),
+            kind: LayoutKind::Tiling,
         });
         assert_eq!(state.workspace("winit", 1).unwrap().layout, "grid");
         assert_eq!(state.workspace("winit", 2).unwrap().layout, "grid");
+    }
+
+    #[test]
+    fn layout_kind_changes_are_scoped_and_survive_replication() {
+        let mut state = EventStreamState::default();
+        state.workspaces.workspaces = vec![
+            workspace(1, "first", true),
+            workspace(2, "first", false),
+            workspace(1, "second", true),
+        ];
+        state.apply(Event::LayoutChanged {
+            output: Some("first".into()),
+            workspace_index: Some(2),
+            name: "custom".into(),
+            kind: LayoutKind::Floating,
+        });
+        assert_eq!(
+            state.workspace("first", 1).unwrap().layout_kind,
+            LayoutKind::Tiling
+        );
+        assert_eq!(
+            state.workspace("first", 2).unwrap().layout_kind,
+            LayoutKind::Floating
+        );
+        assert_eq!(
+            state.workspace("second", 1).unwrap().layout_kind,
+            LayoutKind::Tiling
+        );
+        let mut participant = window(1);
+        participant.is_floating = true;
+        state.apply(Event::WindowOpenedOrChanged {
+            window: participant,
+        });
+        let mut detached = window(1);
+        detached.is_floating = true;
+        detached.is_layout_managed = Some(false);
+        state.apply(Event::WindowOpenedOrChanged {
+            window: detached.clone(),
+        });
+        assert_eq!(state.windows.window(1), Some(&detached));
+        let mut fresh = EventStreamState::default();
+        for event in state.replicate() {
+            assert!(fresh.apply(event).is_none());
+        }
+        assert_eq!(fresh.workspaces.workspaces, state.workspaces.workspaces);
+        assert_eq!(fresh.windows.windows, state.windows.windows);
     }
 
     #[test]

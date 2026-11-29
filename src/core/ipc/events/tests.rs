@@ -1,12 +1,98 @@
 //! Snapshot invalidation and event replay against a real headless core.
 
-use poly_ipc::{EventStreamState, OutputAction};
+use poly_ipc::{EventStreamState, LayoutKind, OutputAction};
 use smithay::backend::input::InputTime;
 use smithay::input::pointer::MotionEvent;
 use smithay::utils::SERIAL_COUNTER;
 
 use super::*;
-use crate::core::test_support::{headless, mapped_window};
+use crate::core::test_support::{headless, load_programs, mapped_window};
+
+#[test]
+fn floating_layout_reload_and_membership_replay_to_live_state() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_first_peer, first) = mapped_window(&mut display, &mut state);
+    let (_second_peer, second) = mapped_window(&mut display, &mut state);
+    let first_id = state.core.layout.by_window(&first).unwrap().id;
+    let second_id = state.core.layout.by_window(&second).unwrap().id;
+    let output = state.core.space.outputs().next().unwrap().clone();
+    let free = r#"layout("custom", {kind:"floating", arrange: ctx => ({})});"#;
+    let tiled = r#"layout("custom", ctx => ({}));"#;
+    let config = state.core.config.clone();
+    state
+        .core
+        .layout
+        .set_config(&config, Some(load_programs(tiled)));
+    LayoutManager::set_layout_on(&mut state, &output, None, "custom").unwrap();
+    LayoutManager::minimize_window(&mut state, second_id);
+    resync(&mut state);
+    let mut replica = state.core.ipc.events.clone();
+    for (source, kind) in [
+        (free, LayoutKind::Floating),
+        (tiled, LayoutKind::Tiling),
+        (free, LayoutKind::Floating),
+    ] {
+        state
+            .core
+            .layout
+            .set_config(&config, Some(load_programs(source)));
+        LayoutManager::relayout(&mut state);
+        let changes = replay(&mut state, &mut replica);
+        assert!(changes.iter().any(|event| return matches!(event,
+            Event::LayoutChanged { name, kind: actual, .. } if name == "custom" && *actual == kind)));
+        assert!(
+            !changes
+                .iter()
+                .any(|event| return matches!(event, Event::WorkspacesChanged { .. }))
+        );
+        assert_eq!(replica.workspace("headless", 1).unwrap().layout_kind, kind);
+        for id in [first_id, second_id] {
+            let window = replica.windows.window(id).unwrap();
+            assert_eq!(window.is_floating, kind == LayoutKind::Floating);
+            assert_eq!(window.is_layout_managed, Some(true));
+        }
+        assert!(replica.windows.window(second_id).unwrap().is_minimized);
+    }
+    LayoutManager::focus_window_id(&mut state, first_id);
+    replay(&mut state, &mut replica);
+    for managed in [false, true] {
+        LayoutManager::toggle_floating(&mut state);
+        let changes = replay(&mut state, &mut replica);
+        assert!(changes.iter().any(|event| return matches!(event,
+            Event::WindowOpenedOrChanged { window } if window.id == first_id && window.is_layout_managed == Some(managed))));
+        assert!(
+            !changes
+                .iter()
+                .any(|event| return matches!(event, Event::FloatingChanged { .. }))
+        );
+        assert!(replica.windows.window(first_id).unwrap().is_floating);
+    }
+    let mut fresh = EventStreamState::default();
+    for event in replica.replicate() {
+        assert!(fresh.apply(event).is_none());
+    }
+    assert_live(&state, &fresh);
+
+    let window_storage = state.core.ipc.events.windows.windows.as_ptr();
+    let workspace_storage = state.core.ipc.events.workspaces.workspaces.as_ptr();
+    for offset in 0..100 {
+        LayoutManager::move_floating(
+            &mut state,
+            &first,
+            smithay::utils::Rectangle::new((offset, offset).into(), (300, 200).into()),
+        );
+        LayoutManager::tick(&mut state);
+        assert!(replay(&mut state, &mut replica).is_empty());
+        assert_eq!(
+            state.core.ipc.events.windows.windows.as_ptr(),
+            window_storage
+        );
+        assert_eq!(
+            state.core.ipc.events.workspaces.workspaces.as_ptr(),
+            workspace_storage
+        );
+    }
+}
 
 fn assert_live(state: &State, replica: &EventStreamState) {
     assert_eq!(replica.workspaces.workspaces, workspaces(state));
@@ -306,6 +392,7 @@ fn sample_window(id: u64) -> Window {
         app_id: Some("test".to_owned()),
         is_focused: false,
         is_floating: false,
+        is_layout_managed: Some(true),
         is_minimized: false,
         fullscreen: None,
         output: Some("headless".to_owned()),
@@ -331,6 +418,32 @@ fn metadata_and_minimized_flags_survive_narrow_event_replay() {
         assert!(replica.apply(event).is_none());
     }
     assert_eq!(replica.windows.windows, live);
+}
+
+#[test]
+fn window_order_changes_use_a_snapshot_only_when_narrow_events_cannot_replay_it() {
+    for (known_ids, live_ids, snapshot) in [
+        (vec![1, 2, 3], vec![2, 3, 1], true),
+        (vec![1, 2, 3], vec![1, 3], false),
+        (vec![1, 2], vec![1, 2, 3], false),
+        (vec![1, 2], vec![3, 1, 2], true),
+    ] {
+        let mut replica = EventStreamState::default();
+        replica.windows.windows = known_ids.into_iter().map(sample_window).collect();
+        let live = live_ids.into_iter().map(sample_window).collect::<Vec<_>>();
+        let mut changes = Vec::new();
+        diff_windows(&replica.windows.windows, &live, &mut changes);
+        assert_eq!(
+            changes
+                .iter()
+                .any(|event| return matches!(event, Event::WindowsChanged { .. })),
+            snapshot
+        );
+        for event in changes {
+            assert!(replica.apply(event).is_none());
+        }
+        assert_eq!(replica.windows.windows, live);
+    }
 }
 
 #[test]

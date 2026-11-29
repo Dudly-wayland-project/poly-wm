@@ -158,6 +158,11 @@ bind("Mod+MouseRight", "resize-window");
 //   return out;
 // });
 // default_layout("columns");
+// A floating layout keeps participants in `ctx.windows`, but lets users move
+// and resize them freely. Omitted rectangles retain saved floating geometry.
+// See `docs/examples/floating.js` for a complete example with a cascade action.
+// layout("free", { kind: "floating", arrange: ctx => ({}) });
+// default_layout("free");
 "##;
 
 /// Write the default configuration for `source`, if it has no file yet.

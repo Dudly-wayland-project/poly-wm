@@ -608,7 +608,7 @@ Actions without arguments:
 | `move-window` | Start an interactive move of the window under the pointer. |
 | `resize-window` | Start an interactive resize of the window under the pointer. |
 | `move-window-left`, `move-window-right`, `move-window-up`, `move-window-down` | Move the focused window in the layout. |
-| `toggle-floating` | Toggle the focused window between tiled and floating. |
+| `toggle-floating` | Toggle the focused window between layout participation and independent floating. |
 | `toggle-fullscreen` | Toggle compositor-managed fullscreen. |
 | `toggle-windowed-fullscreen` | Toggle the client's fullscreen state while the layout still places it. |
 | `cycle-layout` | Switch the active workspace to the next configured layout. |
@@ -618,7 +618,7 @@ Actions without arguments:
 
 Closing or unmapping the focused window hands the keyboard to its neighbour in
 the layout order: the window before it in `ctx.windows`, or the one after it
-when it was the first. Floating windows hand focus to the floating neighbour
+when it was the first. Independent floating windows hand focus to the floating neighbour
 first and fall back to the topmost window of the other list. Focus therefore
 stays where the window was instead of jumping to whichever window mapped last.
 
@@ -926,7 +926,7 @@ layout("dwindle", {
 | `handles_fullscreen` | When true, the layout also positions compositor-managed fullscreen windows. Otherwise fullscreen windows fill their output. |
 | `actions` | Optional. Object of `name(ctx, args) { … }`, described below. |
 | `keybinds` | Optional. Bindings that only apply while a workspace uses this layout. |
-| `insert` | Optional. Hook deciding where a newly mapped tiled window goes. |
+| `insert` | Optional. Hook deciding where a newly mapped layout participant goes. |
 
 Layouts are per workspace. `set-layout` and `cycle-layout` change the active
 workspace of the focused output. A layout function:
@@ -954,6 +954,47 @@ scripted workspace because `ctx.focused` is global. Layout code must not depend
 on unrelated operations calling `arrange`; use `ctx.workspace.id` to separate
 per-workspace state. An explicit `ctx.relayout()` still requests a global
 arrangement, including when called by an action that changes shared state.
+
+### Floating layouts
+
+A floating layout is a script with floating geometry and pointer interactions:
+
+```js
+layout("free", {
+  kind: "floating",
+  arrange(ctx) {
+    return {}; // Keep every participant's saved floating geometry.
+  },
+});
+default_layout("free");
+```
+
+Its participants remain in `ctx.windows`; `ctx.floating` contains only windows
+detached from layout management by `toggle-floating` or a floating window rule.
+Returning a participant's rectangle actively places it. Returning only some ids
+changes only those participants; missing ids keep their floating rectangles.
+New windows initially choose their own client size, clipped and centered in the
+work area, then run the existing `insert` and `arrange` hooks when mapped.
+
+Pointer move and resize operations work freely and own geometry until their
+grab ends. A later `arrange` may place the window again, so return `{}` to let
+users keep their positions. Focusing a floating-layout participant raises it
+within the layout's stack; independent floating windows retain priority above
+the participants. Raising does not change the logical order in `ctx.windows`.
+
+`set-layout` and `cycle-layout` can switch between tiling and floating scripts.
+The compositor preserves participant order, independent floating membership
+and saved floating rectangles across switches, minimization and fullscreen.
+Moving a window to another workspace or output adopts the destination layout's
+category; an active pointer grab keeps control until it ends. Fullscreen and
+window-decoration negotiation remain independent of the layout category.
+
+`setup`, `actions`, `keybinds`, `insert`, `ctx.state` and the JavaScript execution
+budgets work the same way for both categories. A configuration reload can change
+the category of an existing layout name. Existing scripts without `kind` remain
+tiling. [`docs/examples/floating.js`](examples/floating.js) is a complete free
+layout with a one-shot cascade action and bindings for moving, resizing,
+switching layouts and detaching a window.
 
 ### Layout context
 
@@ -992,7 +1033,7 @@ layout("scrolling", {
       return { focus: target };
     },
     "move-column-left"(ctx) {
-      // Build the complete new tiled order.
+      // Build the complete new participant order.
       return {
         order: ctx.windows.map((window) => window.id),
         relayout: true,
@@ -1014,7 +1055,7 @@ The supported effects are:
 | Field | Description |
 | --- | --- |
 | `focus` | Window id to focus. It must belong to the action's workspace. |
-| `order` | Complete new order of the workspace's tiled window ids. It must be a permutation of the current ids; membership is owned by the compositor. |
+| `order` | Complete new order of the visible layout participant ids. It must be a permutation of the current ids; membership is owned by the compositor and minimized windows retain their slots. |
 | `switch_workspace` | 1-based workspace number on the action's output to switch to. |
 | `relayout` | `true` asks for another `arrange` call for the action's workspace even when no other effect changed. Use `ctx.relayout()` when shared state requires a global arrangement. |
 
@@ -1033,11 +1074,11 @@ bind("Mod+E", { layout_action: "focus-left" });
 bind("Mod+Shift+E", { layout_action: ["move-column-left"] });
 ```
 
-`insert` is called when a tiled window maps, before it joins the workspace. It
+`insert` is called when a layout participant maps, before it joins the workspace. It
 receives the workspace context without the new window and a window object with
 the same fields as `ctx.windows` entries; its `x`/`y`/`w`/`h` are the client's
 requested size clipped and centred on the work area, because no layout has
-placed it yet. Return a 1-based position in the tiled order, or nothing to
+placed it yet. Return a 1-based position in the participant order, or nothing to
 append:
 
 ```js
@@ -1067,7 +1108,7 @@ Each entry in `ctx.windows` has:
 | `id` | Stable window id, shared with IPC. |
 | `app_id`, `title` | Client metadata, when set. |
 | `focused` | Whether this window has keyboard focus. |
-| `x`, `y`, `w`, `h` | Current geometry. |
+| `x`, `y`, `w`, `h` | Current geometry for tiling; saved floating geometry for floating layouts, including after returning from tiling. |
 | `geometry` | The same geometry as `{ x, y, w, h }`. |
 | `min_size`, `max_size` | Client size constraints as `{ w, h }`; `0` means unconstrained. |
 

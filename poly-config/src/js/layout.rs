@@ -104,9 +104,11 @@ pub struct LayoutContext {
     pub output: LayoutOutput,
     /// The workspace being arranged.
     pub workspace: LayoutWorkspace,
-    /// Tiled windows, in layout order.
+    /// Layout participants in logical order, including floating-layout members.
+    /// Minimized and compositor-managed fullscreen windows are excluded.
     pub windows: Vec<LayoutWindow>,
-    /// Floating window ids, bottom to top.
+    /// Independent floating window ids, bottom to top, excluding minimized and
+    /// fullscreen windows. Floating-layout participants remain in `windows`.
     pub floating: Vec<u64>,
     /// Fullscreen window ids.
     pub fullscreen: Vec<u64>,
@@ -124,7 +126,7 @@ pub struct LayoutContext {
 pub struct LayoutEffects {
     /// Window id that should receive keyboard focus.
     pub focus: Option<u64>,
-    /// New tiled order, which must be a permutation of the current one.
+    /// New participant order, which must be a permutation of the current one.
     pub order: Option<Vec<u64>>,
     /// 1-based workspace to switch to on the action's output.
     pub switch_workspace: Option<usize>,

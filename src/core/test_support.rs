@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use poly_config::{Config, ConfigSource, ModKey};
 use smithay::desktop::Window;
@@ -20,6 +21,30 @@ use crate::core::Core;
 use crate::core::display::ClientState;
 use crate::core::layout::LayoutManager;
 use crate::state::State;
+
+/// Load real scripted layouts through the normal configuration parser.
+pub(crate) fn load_programs(source: &str) -> poly_config::LayoutPrograms {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::path::Path::new("/tmp/opencode");
+    let base = if base.is_dir() {
+        base.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+    let directory = base.join(format!(
+        "poly-layout-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("config.js");
+    std::fs::write(&path, source).unwrap();
+    let loaded = poly_config::load_file(&path);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+    loaded.config.unwrap();
+    return loaded.layout_programs.unwrap();
+}
 
 /// Keep the event loop and display alive for the state's protocol globals.
 pub(crate) fn headless() -> (EventLoop<'static, State>, Display<State>, State) {

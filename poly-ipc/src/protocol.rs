@@ -480,8 +480,13 @@ pub struct Window {
     pub app_id: Option<String>,
     /// Whether the window holds the keyboard focus.
     pub is_focused: bool,
-    /// Whether the window floats above the layout.
+    /// Whether geometry and interactions use floating policy. This includes
+    /// participants of a floating layout, independently of fullscreen state.
     pub is_floating: bool,
+    /// Whether the window participates in its workspace layout. `None` when
+    /// reading an older compositor; those clients can infer `!is_floating`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_layout_managed: Option<bool>,
     /// Whether the window is minimized.
     ///
     /// A minimized window keeps its workspace assignment and its place in the
@@ -530,6 +535,9 @@ pub struct Workspace {
     pub active_window_id: Option<u64>,
     /// Name of the layout arranging this workspace.
     pub layout: String,
+    /// Interaction and fallback policy; older compositors only had tiling.
+    #[serde(default)]
+    pub layout_kind: LayoutKind,
 }
 
 /// Something that happened in the compositor, for [`Request::EventStream`].
@@ -584,7 +592,7 @@ pub enum Event {
         /// The new mode, or `None` when it is windowed again.
         fullscreen: Option<FullscreenMode>,
     },
-    /// A workspace switched to another layout.
+    /// A workspace switched layouts, or a reload changed the current kind.
     LayoutChanged {
         /// Output name.
         output: Option<String>,
@@ -593,6 +601,9 @@ pub enum Event {
         workspace_index: Option<usize>,
         /// The layout now in use.
         name: String,
+        /// Interaction and fallback policy; absent on older compositors.
+        #[serde(default)]
+        kind: LayoutKind,
     },
     /// The full output state; the first output event of a stream.
     OutputsChanged {
@@ -773,6 +784,7 @@ mod tests {
             is_focused: true,
             active_window_id: Some(3),
             layout: "columns".into(),
+            layout_kind: LayoutKind::Tiling,
         };
         let window = Window {
             id: 3,
@@ -780,6 +792,7 @@ mod tests {
             app_id: Some("foot".into()),
             is_focused: true,
             is_floating: false,
+            is_layout_managed: Some(true),
             is_minimized: false,
             fullscreen: None,
             output: Some("winit".into()),
@@ -808,6 +821,7 @@ mod tests {
                 output: Some("winit".into()),
                 workspace_index: Some(1),
                 name: "columns".into(),
+                kind: LayoutKind::Tiling,
             },
             Event::ConfigLoaded { failed: false },
         ] {
@@ -824,7 +838,55 @@ mod tests {
         assert_eq!(window.title, None);
         assert_eq!(window.workspace, None);
         assert!(!window.is_minimized);
+        assert_eq!(window.is_layout_managed, None);
         let line = r#"{"WindowOpenedOrChanged":{"window":{"id":1,"is_focused":false,"is_floating":false}}}"#;
         assert!(serde_json::from_str::<Event>(line).is_ok());
+    }
+
+    #[test]
+    fn layout_policy_fields_preserve_old_wire_defaults() {
+        let workspace: Workspace = serde_json::from_str(
+            r#"{"index":1,"is_active":true,"is_focused":true,"layout":"columns"}"#,
+        )
+        .unwrap();
+        assert_eq!(workspace.layout_kind, LayoutKind::Tiling);
+        let event: Event =
+            serde_json::from_str(r#"{"LayoutChanged":{"name":"old-layout"}}"#).unwrap();
+        assert_eq!(
+            event,
+            Event::LayoutChanged {
+                output: None,
+                workspace_index: None,
+                name: "old-layout".into(),
+                kind: LayoutKind::Tiling,
+            }
+        );
+        for (floating, managed) in [(false, true), (true, true), (true, false)] {
+            let mut window: Window =
+                serde_json::from_str(r#"{"id":1,"is_focused":false,"is_floating":false}"#).unwrap();
+            window.is_floating = floating;
+            window.is_layout_managed = Some(managed);
+            let json = serde_json::to_value(&window).unwrap();
+            assert_eq!(json["is_layout_managed"], managed);
+            assert_eq!(serde_json::from_value::<Window>(json).unwrap(), window);
+        }
+        for kind in [LayoutKind::Tiling, LayoutKind::Floating] {
+            let event = Event::LayoutChanged {
+                output: Some("headless".into()),
+                workspace_index: Some(1),
+                name: "custom".into(),
+                kind,
+            };
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(
+                json["LayoutChanged"]["kind"],
+                if kind == LayoutKind::Floating {
+                    "floating"
+                } else {
+                    "tiling"
+                }
+            );
+            assert_eq!(serde_json::from_value::<Event>(json).unwrap(), event);
+        }
     }
 }
