@@ -158,6 +158,9 @@ bind("Mod+MouseRight", "resize-window");
 //   return out;
 // });
 // default_layout("columns");
+// Window rules can choose an initial floating size in logical pixels. Either
+// width or height may be omitted; the client chooses any unspecified axis.
+// window_rule({ match: { app_id: "kitty" }, float: true, size: { width: 1000, height: 700 } });
 // A floating layout keeps participants in `ctx.windows`, but lets users move
 // and resize them freely. Omitted rectangles retain saved floating geometry.
 // See `docs/examples/floating.js` for a complete example with a cascade action.

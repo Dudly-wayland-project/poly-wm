@@ -730,6 +730,7 @@ order and the first matching rule wins for every field. `match.app_id` and
 window_rule({
   match: { app_id: "org.gnome.Nautilus" },
   float: true,
+  size: { width: 960, height: 640 },
   radius: 10,
 });
 window_rule({
@@ -751,6 +752,7 @@ window_rule({
 | `match.app_id` | string | Glob matched against the window's `app_id`. |
 | `match.title` | string | Glob matched against the window title. |
 | `float` | bool | Open the window floating. |
+| `size` | object | Initial floating size: `{ width: 960, height: 640 }` in logical pixels. Either axis may be omitted. |
 | `focus` | bool | Whether the window takes keyboard focus when it maps. The default is `true`. |
 | `open_on_output` | string | Open on the first output whose name matches this glob. |
 | `blur` | bool | Enable or disable blur behind the window. |
@@ -759,6 +761,27 @@ window_rule({
 | `opacity` | number | Window opacity, 0.0-1.0. |
 | `no_csd` | bool | Ask for server-side decorations (`true`) or let the client keep its own (`false`). Only effective while `general.prefer_no_csd` exposes the decoration globals. |
 | `window_shader` | string | Per-window GLSL fragment shader, overriding `general.window_shader`. Relative to the root `config.js`. |
+
+`size.width` and `size.height` must be integers from 1 to 2147483647; an empty
+`size` object is rejected. Unspecified axes remain client-chosen. The requested
+size is sent in the first configure and used to center the window in the target
+output's work area, minus `general.gap`. Oversized requests shrink to this area,
+then the client's minimum and maximum size hints apply. A client minimum can
+therefore exceed the available area. Sizes use logical pixels regardless of
+output scale, and `open_on_output` selects the area used for these limits.
+
+The size applies to independent floating windows (`float: true` or automatically
+floating dialogs) and participants in a `kind: "floating"` layout. It does not
+make a window floating by itself. Tiling layouts choose their own slot sizes.
+A floating layout's `insert` and `arrange` hooks receive the rule-sized initial
+geometry; an explicit rectangle returned by `arrange` takes priority. The rule
+is an initial size, so relayouts, metadata changes and configuration reloads do
+not reset a manually resized window. It applies again if the window unmaps
+and maps anew. For example, to choose only a floating window's width:
+
+```js
+window_rule({ match: { app_id: "kitty" }, float: true, size: { width: 1000 } });
+```
 
 A rule with no matcher and no settings is rejected because it would match every
 window while doing nothing.

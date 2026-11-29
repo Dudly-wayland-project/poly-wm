@@ -403,6 +403,92 @@ mod tests {
     use poly_ipc::Action;
 
     #[test]
+    fn window_rule_sizes_accept_partial_and_boundary_dimensions() {
+        let (config, result) = expect_config(
+            "window-sizes",
+            r#"
+            window_rule({float: true, size: {width: 960, height: 640}});
+            window_rule({size: {width: 1}});
+            window_rule({size: {height: 2147483647}});
+            "#,
+        );
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let sizes = config
+            .window_rules
+            .iter()
+            .map(|rule| return rule.size)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sizes,
+            vec![
+                Some(crate::WindowSize {
+                    width: Some(960),
+                    height: Some(640)
+                }),
+                Some(crate::WindowSize {
+                    width: Some(1),
+                    height: None
+                }),
+                Some(crate::WindowSize {
+                    width: None,
+                    height: Some(i32::MAX)
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn window_rule_sizes_reject_invalid_dimensions() {
+        for value in [
+            "0",
+            "-1",
+            "2147483648",
+            "1.5",
+            "NaN",
+            "Infinity",
+            "true",
+            "'960'",
+            "null",
+            "{}",
+            "[]",
+        ] {
+            for axis in ["width", "height"] {
+                let err = expect_errors(
+                    "invalid-window-size",
+                    &format!("window_rule({{size: {{{axis}: {value}}}}});"),
+                );
+                let text = error_text(&err);
+                assert!(text.contains(&format!(".size.{axis}:")), "{value}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn window_rule_sizes_reject_empty_objects_and_wrong_types() {
+        for value in ["{}", "[]", "42", "null", "true", "'960x640'"] {
+            let err = expect_errors(
+                "invalid-size-object",
+                &format!("window_rule({{size: {value}}});"),
+            );
+            assert!(error_text(&err).contains(".size:"));
+        }
+    }
+
+    #[test]
+    fn window_rule_sizes_report_unknown_keys_without_losing_valid_axes() {
+        let (config, result) = expect_config(
+            "size-unknown-key",
+            "window_rule({size: {width: 960, depth: 1}});",
+        );
+        assert_eq!(config.window_rules[0].size.unwrap().width, Some(960));
+        assert!(
+            warning_text(&result)
+                .iter()
+                .any(|warning| return warning.contains(".size.depth"))
+        );
+    }
+
+    #[test]
     fn parses_xwayland_section() {
         let (config, result) = expect_config(
             "xwayland",

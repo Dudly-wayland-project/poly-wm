@@ -79,6 +79,17 @@ pub(crate) fn mapped_window(
     display: &mut Display<State>,
     state: &mut State,
 ) -> (UnixStream, Window) {
+    let (peer, window) = unmapped_window(display, state);
+    let root = window.toplevel().unwrap().wl_surface().clone();
+    LayoutManager::map_window(state, &window, &root);
+    return (peer, window);
+}
+
+/// Construct an xdg-toplevel before its first commit or configure handshake.
+pub(crate) fn unmapped_window(
+    display: &mut Display<State>,
+    state: &mut State,
+) -> (UnixStream, Window) {
     let (server, mut peer) = UnixStream::pair().unwrap();
     let mut handle = display.handle();
     let client = handle
@@ -116,6 +127,5 @@ pub(crate) fn mapped_window(
         .object_from_protocol_id::<WlSurface>(&handle, 2)
         .unwrap();
     let window = state.core.unmapped_windows[&root].window.clone();
-    LayoutManager::map_window(state, &window, &root);
     return (peer, window);
 }

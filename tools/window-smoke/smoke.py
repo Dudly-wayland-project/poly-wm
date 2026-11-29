@@ -118,6 +118,7 @@ output("*", {background: "#000000"});
             return line("done")
 
         ready = line("ready")
+        assert ready == [320, 240, 0, 0], ready
         wait_for(lambda: request("Windows")["Windows"], poly)
 
         def capture(name):
@@ -162,6 +163,56 @@ output("*", {background: "#000000"});
             command("solid")
             assert capture(f"{name}-solid-again") == solid, "Single-pixel frame is not stable"
             print(f"PASS {name}: single-pixel vs shm maximum channel delta {delta}", flush=True)
+
+        client.stdin.close()
+        client.wait(timeout=5)
+        wait_for(lambda: not request("Windows")["Windows"], poly)
+        # The same protocol client now checks the exact first configure, not
+        # merely the eventual size after a corrective configure on mapping.
+        results["sizes"] = {}
+        free = 'layout("free", {kind: "floating", arrange: ctx => ({})});\ndefault_layout("free");\n'
+        for name, rule, layout, scale, hints, first, current in [
+            ("floating-size", {"float": True, "size": {"width": 640, "height": 480}}, "", 1, None, [640, 480], [640, 480]),
+            ("width-only", {"float": True, "size": {"width": 700}}, "", 1, None, [700, 0], [700, 240]),
+            ("height-only", {"float": True, "size": {"height": 400}}, "", 1, None, [0, 400], [320, 400]),
+            ("client-hints", {"float": True, "size": {"width": 100, "height": 900}}, "", 1, "400,200,800,500", [400, 500], [400, 500]),
+            ("auto-floating", {"size": {"width": 640, "height": 480}}, "", 1, "400,300,400,300", [400, 300], [400, 300]),
+            ("floating-layout", {"size": {"width": 640, "height": 480}}, free, 1, None, [640, 480], [640, 480]),
+            ("logical-size", {"float": True, "size": {"width": 640, "height": 480}}, "", 1.5, None, [640, 480], [640, 480]),
+            ("area-limit", {"float": True, "size": {"width": 2147483647, "height": 2147483647}}, "", 1, None, [1248, 768], [1248, 768]),
+            ("tiling-size", {"size": {"width": 640, "height": 480}}, "", 1, None, [1248, 768], [1248, 768]),
+        ]:
+            rule = {"match": {"app_id": f"org.poly.{name}"}, **rule}
+            settings = original.replace("window_rule({float: true});", f"window_rule({json.dumps(rule)});")
+            config.write_text(settings + f'\nconfig({{general: {{gap: 16}}}});\noutput("*", {{scale: {scale}}});\n' + layout)
+            request({"Action": "ReloadConfig"})
+            # Reset the current workspace too: a previously selected floating
+            # layout must not survive into the next tiling case.
+            request({"Action": {"SetLayout": {"name": "free" if layout else "columns"}}})
+            client = start(name, [str(root / "client"), f"org.poly.{name}", *([hints] if hints else [])],
+                           client_env, interactive=True)
+            observed = line("ready")
+            assert observed[2:] == first, f"{name}: initial configure {observed}, expected {first}"
+            observed = command("commit")
+            assert observed[:2] == current, f"{name}: mapped size {observed}, expected {current}"
+            results["sizes"][name] = observed
+            print(f"PASS {name}: first configure {first}, mapped size {current}", flush=True)
+            if name == "floating-size":
+                # Reload only affects future mappings, not this existing one.
+                changed = dict(rule, size={"width": 800, "height": 600})
+                config.write_text(settings.replace(json.dumps(rule), json.dumps(changed)) + '\noutput("*", {scale: 1});\n')
+                request({"Action": "ReloadConfig"})
+                assert command("commit")[:2] == [640, 480], "Reload reset existing floating size"
+                command("unmap")
+                wait_for(lambda: not request("Windows")["Windows"], poly)
+                remapped = command("remap")
+                assert remapped == [800, 600, 800, 600], remapped
+                results["sizes"]["remap"] = remapped
+                print("PASS remap: new rule applies in first configure after unmapping", flush=True)
+            client.stdin.close()
+            client.wait(timeout=5)
+            wait_for(lambda: not request("Windows")["Windows"], poly)
+        (root / "results.json").write_text(json.dumps(results, indent=2) + "\n")
         request({"Action": "Quit"})
         poly.wait(timeout=5)
     finally:

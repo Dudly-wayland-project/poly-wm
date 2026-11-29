@@ -1246,8 +1246,9 @@ impl LayoutManager {
     /// choosing, maps, and only then learns its slot: the window lands at the
     /// wrong size and the neighbours reflow one configure round-trip later.
     /// The window is inserted the way `map_window` will insert it, the layout
-    /// is asked for its rectangle, and the insertion is undone. `None` for
-    /// floating windows, which choose their own size.
+    /// is asked for its rectangle, and the insertion is undone. Floating windows
+    /// choose their own size unless a rule supplies one; unspecified axes are
+    /// zero in that configure so the client still chooses them.
     pub fn initial_size(state: &mut State, window: &Window) -> Option<Size<i32, Logical>> {
         let identity = window_title_and_app_id(window);
         let (app_id, title) = identity.as_pair();
@@ -1256,9 +1257,7 @@ impl LayoutManager {
             .as_ref()
             .and_then(|rule| return rule.float)
             .unwrap_or_else(|| return opens_floating(window));
-        if floating {
-            return None;
-        }
+        let rule_size = rule.and_then(|rule| return rule.size);
         let focus_on_map = rule
             .as_ref()
             .and_then(|rule| return rule.focus)
@@ -1275,8 +1274,10 @@ impl LayoutManager {
             .layout_kind(state.core.layout.layout_name(&output)?);
         // Free layouts let the client choose its initial size. The real map
         // still runs insert/arrange, without speculative changes to JS state.
-        if layout_kind == LayoutKind::Floating {
-            return None;
+        if floating || layout_kind == LayoutKind::Floating {
+            return rule_size.map(|size| {
+                return rule_initial_rect(state, window, Some(&output), size, (0, 0).into()).size;
+            });
         }
         let area = Self::layout_area(state, &output)?;
         // The id `map_window` is about to hand out; nothing is allocated.
@@ -1363,10 +1364,25 @@ impl LayoutManager {
             .as_ref()
             .and_then(|rule| return rule.focus)
             .unwrap_or(true);
+        let rule_size = rule.and_then(|rule| return rule.size);
 
         let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
+        ensure_all_outputs(state, &outputs);
+        let layout_kind = output
+            .as_ref()
+            .and_then(|output| return state.core.layout.layout_name(output))
+            .map_or(LayoutKind::Tiling, |name| {
+                return state.core.layout.layout_kind(name);
+            });
         let size = window.geometry().size;
-        let initial = initial_rect(state, output.as_ref(), size);
+        let initial = if floating || layout_kind == LayoutKind::Floating {
+            rule_size.map(|rule_size| {
+                return rule_initial_rect(state, window, output.as_ref(), rule_size, size);
+            })
+        } else {
+            None
+        }
+        .unwrap_or_else(|| return initial_rect(state, output.as_ref(), size));
         let open_animation = {
             let spec = state.core.config.general.animations.window_open();
             (!spec.duration.is_zero()).then(|| {
@@ -1377,7 +1393,6 @@ impl LayoutManager {
             })
         };
         let output_name = output.as_ref().map(|output| return output.name());
-        ensure_all_outputs(state, &outputs);
         state.core.layout.assign_workspace_ids();
         let id = state.core.layout.next_id;
         state.core.layout.next_id = state.core.layout.next_id.wrapping_add(1).max(1);
@@ -1405,12 +1420,6 @@ impl LayoutManager {
             })
         };
 
-        let layout_kind = output
-            .as_ref()
-            .and_then(|output| return state.core.layout.layout_name(output))
-            .map_or(LayoutKind::Tiling, |name| {
-                return state.core.layout.layout_kind(name);
-            });
         let manager = &mut state.core.layout;
         let managed = ManagedWindow {
             id,
@@ -4811,6 +4820,54 @@ fn initial_rect(
     );
 }
 
+/// Resolve a rule's floating seed before centering it. A zero fallback keeps
+/// an unspecified axis client-chosen in the initial xdg configure. Client
+/// minimums take priority when they cannot fit in the available layout area.
+fn rule_initial_rect(
+    state: &State,
+    window: &Window,
+    output: Option<&smithay::output::Output>,
+    requested: poly_config::WindowSize,
+    fallback: Size<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let area = output.and_then(|output| return LayoutManager::layout_area(state, output));
+    let (min, max) = size_constraints(window);
+    let axis = |requested: Option<i32>, fallback: i32, limit: Option<i32>, min: i32, max: i32| {
+        let mut value = requested.unwrap_or(fallback);
+        if requested.is_none() && value <= 0 {
+            return 0;
+        }
+        if let Some(limit) = limit {
+            value = value.min(limit);
+        }
+        value = value.max(min).max(1);
+        if max > 0 {
+            value = value.min(max);
+        }
+        return value;
+    };
+    let size = Size::from((
+        axis(
+            requested.width,
+            fallback.w,
+            area.map(|area| return area.size.w),
+            min.0,
+            max.0,
+        ),
+        axis(
+            requested.height,
+            fallback.h,
+            area.map(|area| return area.size.h),
+            min.1,
+            max.1,
+        ),
+    ));
+    let loc = area.map_or(Point::from((0, 0)), |area| {
+        return area.loc + Point::from(((area.size.w - size.w) / 2, (area.size.h - size.h) / 2));
+    });
+    return Rectangle::new(loc, size);
+}
+
 /// Shrink `area` by `gap` on every side, never collapsing it.
 ///
 /// Tiny outputs (or absurd gaps) shrink the inset instead of producing an
@@ -4940,6 +4997,7 @@ mod tests {
     mod floating;
     mod incremental;
     mod regression;
+    mod window_size;
 
     use super::*;
 

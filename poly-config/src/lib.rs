@@ -24,7 +24,7 @@ pub use config::{
     Border, ClickMethod, Color, Config, Cursor, Device, Errors, Fullscreen, General, Input,
     Keyboard, LayerInteractivity, LayerRule, LayoutInfo, LayoutOptionValue, ModKey, OutputConfig,
     OutputMode, OutputPosition, OutputScale, OutputTransform, ResizePick, ScrollMethod, Shadow,
-    StartupSpawn, TiledDrag, WindowDrag, WindowRule, Xwayland, resolved_output,
+    StartupSpawn, TiledDrag, WindowDrag, WindowRule, WindowSize, Xwayland, resolved_output,
 };
 pub use default_config::{DEFAULT_CONFIG, write_default};
 pub use error::{ConfigError, ConfigMessage, LocateError};

@@ -15,7 +15,7 @@ use crate::config::{
     Config, Cursor, Device, Fullscreen, General, Input, Keyboard, LayerInteractivity, LayerRule,
     LayoutOptionValue, ModKey, OutputConfig, OutputMode, OutputPosition, OutputScale,
     OutputTransform, ResizePick, ScrollMethod, Shadow, StartupSpawn, TiledDrag, WindowDrag,
-    WindowRule, Xwayland,
+    WindowRule, WindowSize, Xwayland,
 };
 use crate::error::{Errors, path_index, path_key};
 use crate::js::ext as ex;
@@ -1249,6 +1249,7 @@ fn parse_window_rule(
     const KEYS: &[&str] = &[
         "match",
         "float",
+        "size",
         "focus",
         "open_on_output",
         "blur",
@@ -1268,6 +1269,21 @@ fn parse_window_rule(
         rule.title = ex::string(&matcher, "title", &match_path, errors);
     }
     rule.float = ex::boolean(table, "float", path, errors);
+    if let Some(size) = ex::table(table, "size", path, errors) {
+        let size_path = path_key(path, "size");
+        ex::warn_unknown(&size, &size_path, &["width", "height"], errors);
+        let width = ex::integer(&size, "width", &size_path, 1, i64::from(i32::MAX), errors);
+        let height = ex::integer(&size, "height", &size_path, 1, i64::from(i32::MAX), errors);
+        if width.is_none() && height.is_none() {
+            errors.error(&size_path, "expected at least one of width or height");
+        } else {
+            // The integer parser has already checked the positive i32 range.
+            rule.size = Some(WindowSize {
+                width: width.map(|value| return value as i32),
+                height: height.map(|value| return value as i32),
+            });
+        }
+    }
     rule.focus = ex::boolean(table, "focus", path, errors);
     rule.open_on_output = ex::string(table, "open_on_output", path, errors);
     rule.blur = ex::boolean(table, "blur", path, errors);
@@ -1290,6 +1306,7 @@ fn parse_window_rule(
     if rule.app_id.is_none()
         && rule.title.is_none()
         && rule.float.is_none()
+        && rule.size.is_none()
         && rule.focus.is_none()
         && rule.open_on_output.is_none()
         && rule.blur.is_none()

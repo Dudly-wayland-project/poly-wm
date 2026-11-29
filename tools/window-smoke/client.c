@@ -149,6 +149,13 @@ int main(int argc, char **argv) {
     }
     xdg_toplevel_set_app_id(toplevel, argc > 1 ? argv[1] : "org.poly.window-smoke");
     xdg_toplevel_set_title(toplevel, "window-smoke");
+    if (argc > 2) {
+        int min_w, min_h, max_w, max_h;
+        if (argc != 3 || sscanf(argv[2], "%d,%d,%d,%d", &min_w, &min_h, &max_w, &max_h) != 4 ||
+            min_w < 0 || min_h < 0 || max_w < 0 || max_h < 0) return 1;
+        xdg_toplevel_set_min_size(toplevel, min_w, min_h);
+        xdg_toplevel_set_max_size(toplevel, max_w, max_h);
+    }
     wl_surface_commit(surface);
     if (wl_display_roundtrip(display) < 0 || wl_display_roundtrip(display) < 0) return 1;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -172,6 +179,8 @@ int main(int argc, char **argv) {
                 wl_surface_commit(surface);
             } else if (strcmp(line, "remap\n") == 0) {
                 mapped = true;
+                configures = 0;
+                first_width = first_height = 0;
                 xdg_toplevel_set_app_id(toplevel, argc > 1 ? argv[1] : "org.poly.window-smoke");
                 wl_surface_commit(surface);
             } else if (strcmp(line, "commit\n") != 0) return 1;

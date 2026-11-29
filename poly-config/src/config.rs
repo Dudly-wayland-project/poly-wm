@@ -925,7 +925,7 @@ pub struct LayoutInfo {
 
 /// `window_rules[i]`: state and appearance applied when a window maps.
 ///
-/// The layout engine acts on `float`, `focus` and `open_on_output`; the visual
+/// The layout engine acts on `float`, `size`, `focus` and `open_on_output`; the visual
 /// fields are resolved per window when it maps.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WindowRule {
@@ -935,6 +935,9 @@ pub struct WindowRule {
     pub title: Option<String>,
     /// Open the window floating.
     pub float: Option<bool>,
+    /// Initial floating window size in logical pixels. Tiling layouts keep
+    /// control of their slots; a floating layout may override this seed.
+    pub size: Option<WindowSize>,
     /// Take focus when the window maps.
     pub focus: Option<bool>,
     /// Open on the first output whose name matches this glob.
@@ -952,6 +955,15 @@ pub struct WindowRule {
     /// A GLSL window shader for this window, overriding
     /// `general.window_shader`. Resolved like every other path.
     pub window_shader: Option<String>,
+}
+
+/// An initial floating window size, with unspecified axes chosen by the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowSize {
+    /// Width in logical pixels, at least one when specified.
+    pub width: Option<i32>,
+    /// Height in logical pixels, at least one when specified.
+    pub height: Option<i32>,
 }
 
 impl WindowRule {
