@@ -17,7 +17,7 @@ void main() {
     vec2 uv = clamp(coords_geo.xy, 0.0, 1.0);
 
     // Sample the window texture.
-    vec4 color = texture2D(tex, v_coords);
+    vec4 color = poly_is_solid > 0.5 ? poly_solid_color : texture2D(tex, v_coords);
 #if defined(NO_ALPHA)
     color = vec4(color.rgb, 1.0);
 #endif

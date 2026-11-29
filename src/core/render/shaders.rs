@@ -18,9 +18,11 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use glam::Mat3;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::ImportMem;
 use smithay::backend::renderer::gles::{
-    GlesError, GlesPixelProgram, GlesRenderer, GlesTexProgram, Uniform, UniformName, UniformType,
-    UniformValue,
+    GlesError, GlesPixelProgram, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName,
+    UniformType, UniformValue,
 };
 use tracing::warn;
 
@@ -73,6 +75,8 @@ const BUILTIN_INCLUDES: &[(&str, &str)] = &[
 // --- Uniform registries -----------------------------------------------------
 
 const WINDOW_UNIFORMS: &[(&str, UniformType)] = &[
+    ("poly_is_solid", UniformType::_1f),
+    ("poly_solid_color", UniformType::_4f),
     ("poly_scale", UniformType::_1f),
     ("geo_size", UniformType::_2f),
     ("corner_radius", UniformType::_4f),
@@ -298,6 +302,9 @@ fn compile_blur_pass(prelude: &str, source: &UserSource, main: &str) -> String {
 pub struct Shaders {
     /// Window programs by shader path; the empty key is the built-in default.
     windows: HashMap<String, Option<GlesTexProgram>>,
+    /// One sampling texture for clipped single-pixel surfaces. Their actual
+    /// premultiplied color is supplied as a uniform, retaining float precision.
+    solid_texture: Option<GlesTexture>,
     /// Whether each window program references `u_time`.
     window_time: HashMap<String, bool>,
     /// Whether each window program references `u_cursor`.
@@ -334,6 +341,7 @@ impl Shaders {
     pub fn new() -> Shaders {
         return Shaders {
             windows: HashMap::new(),
+            solid_texture: None,
             window_time: HashMap::new(),
             window_cursor: HashMap::new(),
             blur: None,
@@ -347,6 +355,19 @@ impl Shaders {
             warned_time: HashSet::new(),
             epoch: 0,
         };
+    }
+
+    /// A shared 1x1 texture that lets single-pixel surfaces use window shaders.
+    ///
+    /// Smithay draws these with `draw_solid`, which bypasses texture programs.
+    /// The texture only supplies coordinates; the shader receives the color.
+    pub fn solid_texture(&mut self, renderer: &mut GlesRenderer) -> Result<GlesTexture, GlesError> {
+        if let Some(texture) = &self.solid_texture {
+            return Ok(texture.clone());
+        }
+        let texture = renderer.import_memory(&[255; 4], Fourcc::Abgr8888, (1, 1).into(), false)?;
+        self.solid_texture = Some(texture.clone());
+        return Ok(texture);
     }
 
     /// Compile (or recompile) programs for `config`.

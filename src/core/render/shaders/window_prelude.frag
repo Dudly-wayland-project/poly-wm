@@ -26,6 +26,11 @@ uniform float tint;
 
 // --- Injected by Poly --------------------------------------------------------
 
+// Single-pixel buffers have no imported texture. They use the same shading
+// path with their premultiplied float color and a shared coordinate texture.
+uniform float poly_is_solid;
+uniform vec4 poly_solid_color;
+
 // Output scale (physical pixels per logical pixel).
 uniform float poly_scale;
 // Window size in logical pixels.

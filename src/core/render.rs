@@ -38,7 +38,7 @@ use smithay::backend::renderer::element::RenderElementStates;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
 use smithay::backend::renderer::element::surface::{
-    WaylandSurfaceRenderElement, render_elements_from_surface_tree,
+    WaylandSurfaceRenderElement, WaylandSurfaceTexture, render_elements_from_surface_tree,
 };
 use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
 use smithay::backend::renderer::element::utils::{
@@ -1011,12 +1011,29 @@ fn push_window<R>(
         }
     }
     for element in rendered {
+        let solid_texture = if clip.is_some()
+            && matches!(element.texture(), WaylandSurfaceTexture::SolidColor(_))
+        {
+            match core.shaders.solid_texture(renderer.as_gles_renderer()) {
+                Ok(texture) => Some(texture),
+                Err(err) => {
+                    core.decorations.warn_once(
+                        managed.id,
+                        &format!("cannot shade single-pixel window buffer: {err}"),
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         elements.push(OutputElements::Window(WindowElement::new(
             element,
             location,
             rescale,
             clip.clone(),
             decorations.epoch,
+            solid_texture,
         )));
     }
 

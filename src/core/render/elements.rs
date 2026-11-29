@@ -17,7 +17,9 @@ use glam::{Mat3, Vec2};
 use smithay::backend::renderer::buffer_y_inverted;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::surface::{
+    WaylandSurfaceRenderElement, WaylandSurfaceTexture,
+};
 use smithay::backend::renderer::element::texture::TextureRenderElement;
 use smithay::backend::renderer::element::utils::CropRenderElement;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
@@ -228,8 +230,14 @@ impl WindowClip {
 
         let uniforms = &self.uniforms;
         let logical_size = (self.geometry.size.w as f32, self.geometry.size.h as f32);
+        let (is_solid, solid_color) = match inner.texture() {
+            WaylandSurfaceTexture::SolidColor(color) => (1.0f32, color.components()),
+            WaylandSurfaceTexture::Texture(_) => (0.0, [0.0; 4]),
+        };
 
         return vec![
+            Uniform::new("poly_is_solid", is_solid),
+            Uniform::new("poly_solid_color", solid_color),
             Uniform::new("poly_scale", self.scale),
             Uniform::new("geo_size", logical_size),
             Uniform::new("corner_radius", <[f32; 4]>::from(self.corner_radius)),
@@ -290,6 +298,9 @@ pub struct WindowElement<R: PolyRenderer> {
     rescale: Scale<f64>,
     /// Clipping and shading; `None` for the plain path.
     clip: Option<WindowClip>,
+    /// Shared coordinate texture for a clipped single-pixel buffer. Using the
+    /// normal solid draw would skip rounding, workspace clipping and shading.
+    solid_texture: Option<GlesTexture>,
 }
 
 impl<R: PolyRenderer> WindowElement<R> {
@@ -300,6 +311,7 @@ impl<R: PolyRenderer> WindowElement<R> {
         rescale: Scale<f64>,
         clip: Option<WindowClip>,
         epoch: usize,
+        solid_texture: Option<GlesTexture>,
     ) -> Self {
         let id = inner.id().namespaced(epoch);
         return Self {
@@ -308,6 +320,7 @@ impl<R: PolyRenderer> WindowElement<R> {
             origin,
             rescale,
             clip,
+            solid_texture,
         };
     }
 }
@@ -441,6 +454,21 @@ where
         };
 
         let uniforms = clip.compute_uniforms(&self.inner);
+        if let Some(texture) = &self.solid_texture {
+            return R::as_gles_frame(frame)
+                .render_texture_from_to(
+                    texture,
+                    src,
+                    dst,
+                    damage,
+                    opaque_regions,
+                    self.inner.transform(),
+                    self.inner.alpha(),
+                    Some(&clip.program),
+                    &uniforms,
+                )
+                .map_err(R::gles_error);
+        }
         R::as_gles_frame(frame).override_default_tex_program(clip.program.clone(), uniforms);
         let result =
             RenderElement::<R>::draw(&self.inner, frame, src, dst, damage, opaque_regions, cache);
