@@ -120,6 +120,10 @@ fn exception_accessors_are_bounded_and_the_runtime_recovers() {
 #[test]
 fn layout_definition_getters_and_proxy_traps_are_bounded() {
     for (name, definition) in [
+        (
+            "kind",
+            "({ get kind() { while (true) {} }, arrange: ctx => ({}) })",
+        ),
         ("arrange", "({ get arrange() { while (true) {} } })"),
         (
             "actions",

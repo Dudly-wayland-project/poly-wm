@@ -921,6 +921,7 @@ layout("dwindle", {
 | Field | Description |
 | --- | --- |
 | `arrange` | Required. The function called whenever geometry is needed. |
+| `kind` | Optional layout category: `"tiling"` (the default) or `"floating"`. Function shorthand is always tiling. |
 | `setup` | Optional. Called once when the configuration loads, with the same `ctx` (without windows). |
 | `handles_fullscreen` | When true, the layout also positions compositor-managed fullscreen windows. Otherwise fullscreen windows fill their output. |
 | `actions` | Optional. Object of `name(ctx, args) { … }`, described below. |

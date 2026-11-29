@@ -912,6 +912,8 @@ pub enum StartupSpawn {
 pub struct LayoutInfo {
     /// The name used by `default_layout`, `set-layout` and `cycle-layout`.
     pub name: String,
+    /// Geometry fallback and interactive movement policy.
+    pub kind: poly_ipc::LayoutKind,
     /// Whether the layout also positions fullscreen windows.
     pub handles_fullscreen: bool,
     /// Key bindings that only apply while a workspace uses this layout.

@@ -16,6 +16,8 @@ pub mod glob;
 mod js;
 mod locate;
 
+pub use poly_ipc::LayoutKind;
+
 pub use binds::{Key, KeyParseError, Keybind, Modifiers, Trigger};
 pub use config::{
     AccelProfile, AnimationCurve, AnimationOverride, AnimationSpec, Animations, Blur, BlurShader,

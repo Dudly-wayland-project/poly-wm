@@ -20,8 +20,8 @@ mod state;
 
 pub use action::{Action, InvalidAction, argless_action_names};
 pub use protocol::{
-    CaptureMetrics, Event, FullscreenMode, LayoutMetrics, LoopMetrics, Metrics, Mode, Output,
-    OutputAction, OutputConfigChanged, OutputMetrics, PresentationMetrics, Reply, Request,
+    CaptureMetrics, Event, FullscreenMode, LayoutKind, LayoutMetrics, LoopMetrics, Metrics, Mode,
+    Output, OutputAction, OutputConfigChanged, OutputMetrics, PresentationMetrics, Reply, Request,
     Response, TimingMetrics, Window, Workspace, XwaylandStatus,
 };
 pub use socket::{IpcError, SOCKET_ENV, Socket, socket_path};

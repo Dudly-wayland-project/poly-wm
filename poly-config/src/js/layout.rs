@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use poly_ipc::Action;
+use poly_ipc::{Action, LayoutKind};
 use rquickjs::{Array, Context, Ctx, Function, IntoJs, Object, Persistent, Value as JsValue};
 
 use crate::binds::{Key, Keybind};
@@ -151,6 +151,7 @@ impl std::error::Error for LayoutError {}
 /// One named layout, with its JavaScript handles.
 struct Program {
     name: String,
+    kind: LayoutKind,
     handles_fullscreen: bool,
     arrange: Persistent<Function<'static>>,
     /// `actions.<name> = ctx => …`.
@@ -280,6 +281,13 @@ impl LayoutPrograms {
             .programs
             .iter()
             .any(|program| return program.name == name);
+    }
+
+    /// Interaction and fallback policy; unknown names use native tiling.
+    pub fn kind(&self, name: &str) -> LayoutKind {
+        return self
+            .find(name)
+            .map_or(LayoutKind::Tiling, |program| return program.kind);
     }
 
     /// Whether a layout positions fullscreen windows itself.
@@ -593,6 +601,7 @@ fn parse_program<'js>(
         budget,
     } = env;
     let mut setup = None;
+    let mut kind = LayoutKind::Tiling;
     let mut handles_fullscreen = false;
     let mut actions = HashMap::new();
     let mut keybinds = Vec::new();
@@ -606,6 +615,7 @@ fn parse_program<'js>(
             path,
             &[
                 "arrange",
+                "kind",
                 "setup",
                 "handles_fullscreen",
                 "actions",
@@ -615,6 +625,25 @@ fn parse_program<'js>(
             errors,
         );
 
+        if let Some(value) = get_field(ctx, object, "kind", path, errors) {
+            if !value.is_undefined() {
+                kind = match value
+                    .as_string()
+                    .and_then(|value| return value.to_string().ok())
+                    .as_deref()
+                {
+                    Some("tiling") => LayoutKind::Tiling,
+                    Some("floating") => LayoutKind::Floating,
+                    _ => {
+                        errors.error(
+                            path_key(path, "kind"),
+                            "expected \"tiling\" or \"floating\"",
+                        );
+                        return None;
+                    }
+                };
+            }
+        }
         let arrange = match function_field(ctx, object, "arrange", path, errors) {
             Ok(Some(function)) => function,
             Ok(None) => {
@@ -672,11 +701,13 @@ fn parse_program<'js>(
 
     let info = LayoutInfo {
         name: name.to_owned(),
+        kind,
         handles_fullscreen,
         keybinds,
     };
     let program = Program {
         name: name.to_owned(),
+        kind,
         handles_fullscreen,
         arrange: Persistent::save(ctx, arrange),
         actions: actions
@@ -1292,6 +1323,84 @@ mod tests {
     use super::*;
     use crate::ConfigLoadResult;
     use crate::js::test_support::{expect_config, layout_context, layout_entry};
+
+    #[test]
+    fn layout_kinds_default_to_tiling_and_preserve_hooks() {
+        let (config, loaded) = expect_config(
+            "layout-kinds",
+            r#"
+            layout("plain", ctx => ({}));
+            layout("explicit", { kind: "tiling", arrange: ctx => ({}) });
+            layout("free", {
+                kind: "floating", setup: ctx => { ctx.state.ready = true; },
+                arrange: ctx => { if (!ctx.state.ready) throw Error("setup"); return {}; },
+                insert: (ctx, window) => 1,
+                actions: { refresh: ctx => ({ relayout: true }) },
+                keybinds: { "Mod+R": "refresh" },
+            });
+            default_layout("free");
+        "#,
+        );
+        assert_eq!(
+            config
+                .layouts
+                .iter()
+                .map(|info| return info.kind)
+                .collect::<Vec<_>>(),
+            [LayoutKind::Tiling, LayoutKind::Tiling, LayoutKind::Floating]
+        );
+        let programs = programs(&loaded);
+        assert_eq!(programs.kind("free"), LayoutKind::Floating);
+        assert_eq!(programs.kind("columns"), LayoutKind::Tiling);
+        assert_eq!(programs.kind("missing"), LayoutKind::Tiling);
+        assert!(
+            programs
+                .arrange("free", &layout_context())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            programs
+                .insert("free", &layout_context(), &layout_entry())
+                .unwrap(),
+            Some(0)
+        );
+        assert!(
+            programs
+                .invoke_action("free", "refresh", &layout_context(), &[])
+                .unwrap()
+                .relayout
+        );
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn invalid_layout_kinds_are_errors_and_arrange_remains_required() {
+        use crate::js::test_support::{error_text, expect_errors};
+        for (index, value) in [
+            "null",
+            "true",
+            "42",
+            "{}",
+            "[]",
+            "\"Floating\"",
+            "\"unknown\"",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let errors = expect_errors(
+                &format!("invalid-layout-kind-{index}"),
+                &format!("layout('bad', {{ kind: {value}, arrange: ctx => ({{}}) }});"),
+            );
+            assert!(error_text(&errors).contains("kind"));
+        }
+        let errors = expect_errors(
+            "floating-missing-arrange",
+            "layout('bad', {kind: 'floating'});",
+        );
+        assert!(error_text(&errors).contains("arrange"));
+    }
 
     /// A context with two tiled windows, ids 3 and 4.
     fn two_windows() -> LayoutContext {

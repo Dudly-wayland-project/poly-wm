@@ -456,6 +456,17 @@ pub struct Mode {
     pub refresh: u32,
 }
 
+/// Geometry and interaction policy of a named layout.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutKind {
+    /// Layout-managed windows use tiled interactions and column fallback.
+    #[default]
+    Tiling,
+    /// Layout-managed windows can move freely and retain omitted geometry.
+    Floating,
+}
+
 /// One managed window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Window {
