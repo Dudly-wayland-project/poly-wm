@@ -132,6 +132,7 @@ fn parse_general(table: &Table, root: &Path, errors: &mut Errors) -> General {
             "gap",
             "animations",
             "border",
+            "title_bar",
             "shadow",
             "blur",
             "opacity",
@@ -165,6 +166,9 @@ fn parse_general(table: &Table, root: &Path, errors: &mut Errors) -> General {
     }
     if let Some(t) = ex::table(table, "border", "general", errors) {
         general.border = parse_border(&t, errors);
+    }
+    if let Some(t) = ex::table(table, "title_bar", "general", errors) {
+        general.title_bar = parse_title_bar(&t, errors);
     }
     if let Some(t) = ex::table(table, "shadow", "general", errors) {
         general.shadow = parse_shadow(&t, "general.shadow", Shadow::default(), errors);
@@ -303,6 +307,109 @@ fn parse_border(table: &Table, errors: &mut Errors) -> Border {
         }
     }
     return border;
+}
+
+fn title_bar_mode(
+    table: &Table,
+    key: &str,
+    path: &str,
+    errors: &mut Errors,
+) -> Option<crate::TitleBarMode> {
+    let value = ex::string(table, key, path, errors)?;
+    let mode = crate::TitleBarMode::parse(&value);
+    if mode.is_none() {
+        errors.error(
+            path_key(path, key),
+            "expected off, negotiated, on or forced",
+        );
+    }
+    return mode;
+}
+
+fn title_bar_buttons(
+    table: &Table,
+    key: &str,
+    path: &str,
+    errors: &mut Errors,
+) -> Option<Vec<crate::TitleBarButton>> {
+    let names = ex::string_list(table, key, path, errors)?;
+    let mut buttons = Vec::new();
+    for name in names {
+        match crate::TitleBarButton::parse(&name) {
+            Some(button) if !buttons.contains(&button) => buttons.push(button),
+            Some(_) => errors.error(path_key(path, key), format!("duplicate button: {name}")),
+            None => errors.error(path_key(path, key), format!("unknown button: {name}")),
+        }
+    }
+    return Some(buttons);
+}
+
+fn parse_title_bar(table: &Table, errors: &mut Errors) -> crate::TitleBar {
+    let path = "general.title_bar";
+    let mut bar = crate::TitleBar::default();
+    ex::warn_unknown(
+        table,
+        path,
+        &[
+            "mode",
+            "height",
+            "font",
+            "font_size",
+            "button_position",
+            "buttons",
+            "background",
+            "background_unfocused",
+            "text",
+            "text_unfocused",
+            "hover",
+            "pressed",
+            "close_hover",
+        ],
+        errors,
+    );
+    if let Some(mode) = title_bar_mode(table, "mode", path, errors) {
+        bar.mode = mode;
+    }
+    if let Some(height) = ex::integer(table, "height", path, 16, 128, errors) {
+        bar.height = height as i32;
+    }
+    if let Some(size) = ex::integer(table, "font_size", path, 6, 64, errors) {
+        bar.font_size = size as i32;
+    }
+    if let Some(font) = ex::string(table, "font", path, errors) {
+        if font.trim().is_empty() {
+            errors.error(path_key(path, "font"), "font family must not be empty");
+        } else {
+            bar.font = font;
+        }
+    }
+    if let Some(position) = ex::string(table, "button_position", path, errors) {
+        match position.as_str() {
+            "left" => bar.button_position = crate::TitleBarButtonPosition::Left,
+            "right" => bar.button_position = crate::TitleBarButtonPosition::Right,
+            _ => errors.error(path_key(path, "button_position"), "expected left or right"),
+        }
+    }
+    if let Some(buttons) = title_bar_buttons(table, "buttons", path, errors) {
+        bar.buttons = buttons;
+    }
+    for (key, target) in [
+        ("background", &mut bar.background),
+        ("background_unfocused", &mut bar.background_unfocused),
+        ("text", &mut bar.text),
+        ("text_unfocused", &mut bar.text_unfocused),
+        ("hover", &mut bar.hover),
+        ("pressed", &mut bar.pressed),
+        ("close_hover", &mut bar.close_hover),
+    ] {
+        if let Some(value) = ex::string(table, key, path, errors) {
+            match Color::parse(&value) {
+                Some(color) => *target = color,
+                None => errors.error(path_key(path, key), "expected #rgb, #rrggbb or #rrggbbaa"),
+            }
+        }
+    }
+    return bar;
 }
 
 fn parse_shadow(table: &Table, path: &str, mut shadow: Shadow, errors: &mut Errors) -> Shadow {
@@ -730,6 +837,7 @@ fn parse_bind(value: &Value, path: &str, errors: &mut Errors) -> Option<(Action,
                 "move_window_to_workspace",
                 "minimize_window",
                 "restore_window",
+                "toggle_maximized",
                 "layout_action",
             ];
             ex::warn_unknown(table, path, KEYS, errors);
@@ -797,6 +905,7 @@ fn parse_inline_action(table: &Table, path: &str, errors: &mut Errors) -> Option
         "move_window_to_workspace",
         "minimize_window",
         "restore_window",
+        "toggle_maximized",
         "layout_action",
     ];
 
@@ -822,6 +931,8 @@ fn parse_inline_action(table: &Table, path: &str, errors: &mut Errors) -> Option
                 .map(|id| return Action::MinimizeWindow { id }),
             "restore_window" => parse_optional_window_id(&value, &field_path, errors)
                 .map(|id| return Action::RestoreWindow { id }),
+            "toggle_maximized" => parse_optional_window_id(&value, &field_path, errors)
+                .map(|id| return Action::ToggleMaximized { id }),
             "layout_action" => parse_layout_action(&value, &field_path, errors),
             _ => parse_workspace_index(&value, &field_path, errors, false),
         };
@@ -1257,6 +1368,8 @@ fn parse_window_rule(
         "shadow",
         "opacity",
         "no_csd",
+        "title_bar",
+        "title_bar_buttons",
         "window_shader",
     ];
     ex::warn_unknown(table, path, KEYS, errors);
@@ -1291,6 +1404,8 @@ fn parse_window_rule(
     rule.shadow = ex::boolean(table, "shadow", path, errors);
     rule.opacity = ex::number(table, "opacity", path, errors);
     rule.no_csd = ex::boolean(table, "no_csd", path, errors);
+    rule.title_bar = title_bar_mode(table, "title_bar", path, errors);
+    rule.title_bar_buttons = title_bar_buttons(table, "title_bar_buttons", path, errors);
     if let Some(value) = ex::string(table, "window_shader", path, errors) {
         rule.window_shader = Some(resolve_path(Some(root), &value).display().to_string());
     }
@@ -1314,6 +1429,8 @@ fn parse_window_rule(
         && rule.shadow.is_none()
         && rule.opacity.is_none()
         && rule.no_csd.is_none()
+        && rule.title_bar.is_none()
+        && rule.title_bar_buttons.is_none()
         && rule.window_shader.is_none()
     {
         errors.error(path, "an empty window rule matches every window");

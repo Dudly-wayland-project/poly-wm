@@ -25,6 +25,8 @@ pub(crate) mod parse;
 pub(crate) mod path;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod titlebar_tests;
 pub(crate) mod value;
 
 use std::path::{Path, PathBuf};

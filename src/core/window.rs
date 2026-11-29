@@ -268,6 +268,9 @@ fn create_foreign_toplevel(state: &mut State, window: &Window, root: &WlSurface,
 
 /// Update the taskbar entry after the client changed its title or app id.
 pub fn update_foreign_toplevel(state: &mut State, root: &WlSurface) {
+    if let Some(window) = window_for_root(state, root) {
+        LayoutManager::refresh_window_visuals(state, &window);
+    }
     if state.core.layout.by_root(root).is_some() {
         state.core.ipc.invalidation.windows();
     }
@@ -421,7 +424,7 @@ pub(crate) fn take_closing_snapshot(
             managed.id,
             output,
             workspace,
-            managed.is_tiled(),
+            managed.is_tiled() && !managed.maximized,
             managed.fullscreen == Some(crate::core::layout::FullscreenMode::Fullscreen),
             // The live window may still be scaling in; bake the frame the user
             // actually sees instead of jumping to the target size at close.
@@ -442,7 +445,11 @@ pub(crate) fn take_closing_snapshot(
             rect,
             alpha,
             scale: open_scale,
-            fullscreen: fullscreen.then_some(crate::core::layout::FullscreenMode::Fullscreen),
+            fullscreen: state
+                .core
+                .layout
+                .by_root(root)
+                .and_then(|managed| return managed.fullscreen),
             visuals,
         };
         let crate::state::State { backend, core, .. } = state;

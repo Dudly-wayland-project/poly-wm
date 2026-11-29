@@ -145,14 +145,31 @@ impl XdgShellHandler for State {
         crate::core::popups::start_popup_grab(self, surface, &seat, serial);
     }
 
-    // Maximize is not implemented: acknowledge it with a configure that does not
-    // set the state, so clients are not left waiting. Tiling and fullscreen are
-    // owned by the layout engine.
     fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self
+            .core
+            .layout
+            .by_root(surface.wl_surface())
+            .map(|window| return window.id)
+        {
+            LayoutManager::set_maximized(self, id, true);
+        } else {
+            surface.with_pending_state(|pending| pending.states.set(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Maximized));
+        }
         surface.send_configure();
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self
+            .core
+            .layout
+            .by_root(surface.wl_surface())
+            .map(|window| return window.id)
+        {
+            LayoutManager::set_maximized(self, id, false);
+        } else {
+            surface.with_pending_state(|pending| pending.states.unset(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Maximized));
+        }
         surface.send_configure();
     }
 

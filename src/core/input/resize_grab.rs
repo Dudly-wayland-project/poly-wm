@@ -68,18 +68,19 @@ impl ResizeEdges {
 
     /// The cursor that goes with these edges.
     pub fn cursor_icon(self) -> CursorIcon {
-        return match (
-            self.contains(Self::LEFT) || self.contains(Self::RIGHT),
-            self.contains(Self::TOP),
-            self.contains(Self::BOTTOM),
-        ) {
-            (true, true, _) => CursorIcon::NwseResize,
-            (true, false, true) => CursorIcon::NeswResize,
-            (true, false, false) => CursorIcon::EwResize,
-            (false, true, _) => CursorIcon::NsResize,
-            (false, false, true) => CursorIcon::NsResize,
-            (false, false, false) => CursorIcon::Default,
-        };
+        if self.contains(Self::LEFT | Self::TOP) || self.contains(Self::RIGHT | Self::BOTTOM) {
+            return CursorIcon::NwseResize;
+        }
+        if self.contains(Self::RIGHT | Self::TOP) || self.contains(Self::LEFT | Self::BOTTOM) {
+            return CursorIcon::NeswResize;
+        }
+        if self.intersects(Self::LEFT | Self::RIGHT) {
+            return CursorIcon::EwResize;
+        }
+        if self.intersects(Self::TOP | Self::BOTTOM) {
+            return CursorIcon::NsResize;
+        }
+        return CursorIcon::Default;
     }
 }
 
@@ -144,7 +145,7 @@ impl ResizeGrab {
             (
                 managed.rect_at(std::time::Instant::now()),
                 managed.is_tiled(),
-                managed.fullscreen.is_some(),
+                managed.fullscreen.is_some() || managed.maximized,
             )
         };
         if fullscreen {
@@ -188,7 +189,16 @@ impl ResizeGrab {
         // (`window_drag` always needs something to drag).
         let hints = size_hints(&self.window);
         let min_w = hints.min_w.unwrap_or(MIN_SIZE).max(MIN_SIZE);
-        let min_h = hints.min_h.unwrap_or(MIN_SIZE).max(MIN_SIZE);
+        let height = state
+            .core
+            .layout
+            .by_window(&self.window)
+            .map_or(0, |managed| return managed.title_bar_height());
+        let min_h = hints
+            .min_h
+            .unwrap_or(MIN_SIZE)
+            .max(MIN_SIZE)
+            .saturating_add(height);
 
         if rect.size.w < min_w {
             if self.edges.contains(ResizeEdges::LEFT) {
@@ -206,7 +216,7 @@ impl ResizeGrab {
             rect.size.w = rect.size.w.min(max_w);
         }
         if let Some(max_h) = hints.max_h {
-            rect.size.h = rect.size.h.min(max_h);
+            rect.size.h = rect.size.h.min(max_h.saturating_add(height));
         }
 
         let _ = state;

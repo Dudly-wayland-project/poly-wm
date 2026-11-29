@@ -81,6 +81,10 @@ pub struct ManagedWindow {
     pub minimized: bool,
     /// Whether it is fullscreen.
     pub fullscreen: Option<FullscreenMode>,
+    /// Maximize to the output work area; membership and restore geometry survive.
+    pub maximized: bool,
+    /// Last resolved frame height, including while fullscreen hides the frame.
+    decoration_height: i32,
     /// The rectangle to return to when a floating window stops being
     /// fullscreen.
     floating_rect: Rectangle<i32, Logical>,
@@ -228,6 +232,9 @@ fn drawn_size(window: &Window) -> Size<i32, Logical> {
 /// Ask the client for `size`; `resizing` also sets or clears the protocol state
 /// that tells it the compositor is dragging an edge.
 fn send_resize_configure(managed: &mut ManagedWindow, size: Size<i32, Logical>, resizing: bool) {
+    let size =
+        crate::core::titlebar::content_rect(Rectangle::from_size(size), managed.title_bar_height())
+            .size;
     let Some(toplevel) = managed.window.toplevel() else {
         return;
     };
@@ -627,6 +634,8 @@ pub struct WindowSnapshot {
     pub layout_managed: bool,
     /// Whether it is minimized.
     pub minimized: bool,
+    /// Whether the window is maximized to the usable output area.
+    pub maximized: bool,
     /// Fullscreen mode, when fullscreen.
     pub fullscreen: Option<FullscreenMode>,
 }
@@ -763,8 +772,9 @@ impl LayoutManager {
         for window in self.windows.values_mut() {
             let identity = window_title_and_app_id(&window.window);
             let (app_id, title) = identity.as_pair();
-            window.visuals =
+            let visuals =
                 crate::core::render::visual::WindowVisuals::resolve(config, app_id, title);
+            window.set_visuals(visuals);
         }
         let names = self.layout_names.clone();
         let programs = self.programs.as_ref();
@@ -803,6 +813,34 @@ impl LayoutManager {
     pub fn by_root(&self, root: &WlSurface) -> Option<&ManagedWindow> {
         let id = self.roots.get(root)?;
         return self.windows.get(id);
+    }
+
+    /// Look up a managed window by its stable IPC id.
+    pub fn by_id(&self, id: u64) -> Option<&ManagedWindow> {
+        return self.windows.get(&id);
+    }
+
+    /// Re-resolve rules and protocol decoration changes without losing content size.
+    pub fn refresh_window_visuals(state: &mut State, window: &Window) {
+        let identity = window_title_and_app_id(window);
+        let (app_id, title) = identity.as_pair();
+        let visuals =
+            crate::core::render::visual::WindowVisuals::resolve(&state.core.config, app_id, title);
+        let Some(id) = state
+            .core
+            .layout
+            .by_window(window)
+            .map(|managed| return managed.id)
+        else {
+            return;
+        };
+        if let Some(managed) = state.core.layout.windows.get_mut(&id) {
+            managed.set_visuals(visuals);
+        }
+        state.core.layout.invalidate_window(id);
+        state.core.layout.dirty_space = true;
+        Self::relayout_dirty(state);
+        state.core.queue_redraw_all();
     }
 
     /// The managed window for a Smithay window handle.
@@ -988,14 +1026,15 @@ impl LayoutManager {
                 push(self, view, now, &mut result, *id, index);
             }
         }
-        if self.programs.as_ref().is_some_and(|programs| {
-            return layout
-                .workspaces
-                .iter()
-                .any(|workspace| return programs.kind(&workspace.layout) == LayoutKind::Floating);
-        }) {
-            // Free-layout stacking follows Space, without changing the logical
-            // order seen by scripts or remembered for a return to tiling.
+        if result.iter().any(|placed| return placed.managed.maximized)
+            || self.programs.as_ref().is_some_and(|programs| {
+                return layout.workspaces.iter().any(|workspace| {
+                    return programs.kind(&workspace.layout) == LayoutKind::Floating;
+                });
+            })
+        {
+            // Free and maximized participants follow Space, without changing
+            // the logical order remembered for a return to tiling.
             let ranks = space
                 .elements()
                 .enumerate()
@@ -1009,7 +1048,7 @@ impl LayoutManager {
                 let window = placed.managed;
                 return if !window.layout_managed {
                     (2, 0)
-                } else if window.is_tiled() {
+                } else if window.is_tiled() && !window.maximized {
                     (0, 0)
                 } else {
                     (1, ranks.get(&window.id).copied().unwrap_or(usize::MAX))
@@ -1023,7 +1062,9 @@ impl LayoutManager {
     /// floating windows retain their existing priority above layout participants.
     pub fn raise_floating(state: &mut State, window: &Window) {
         if state.core.layout.by_window(window).is_some_and(|managed| {
-            return managed.layout_managed && !managed.is_tiled() && managed.fullscreen.is_none();
+            return managed.layout_managed
+                && (!managed.is_tiled() || managed.maximized)
+                && managed.fullscreen.is_none();
         }) {
             state.core.space.raise_element(window, false);
             state.core.layout.dirty_space = true;
@@ -1119,6 +1160,7 @@ impl LayoutManager {
             layout_managed: managed.layout_managed,
             minimized: managed.minimized,
             fullscreen: managed.fullscreen,
+            maximized: managed.maximized,
         });
     }
 
@@ -1268,6 +1310,13 @@ impl LayoutManager {
         state.core.ipc.invalidation.layout();
         ensure_all_outputs(state, &outputs);
         state.core.layout.ensure_output(&output);
+        let visuals =
+            crate::core::render::visual::WindowVisuals::resolve(&state.core.config, app_id, title);
+        let title_height = crate::core::titlebar::height(window, &visuals);
+        if initially_maximized(window) {
+            let outer = Self::work_area(state, &output)?;
+            return Some(crate::core::titlebar::content_rect(outer, title_height).size);
+        }
         let layout_kind = state
             .core
             .layout
@@ -1287,7 +1336,7 @@ impl LayoutManager {
         }
         let seed = Rectangle::new(area.loc, area.size);
         let insert_at = {
-            let (min_size, max_size) = size_constraints(window);
+            let (min_size, max_size) = outer_constraints(window, title_height);
             let entry = LayoutWindow {
                 id,
                 app_id: app_id.map(str::to_owned),
@@ -1308,6 +1357,8 @@ impl LayoutManager {
             layout_kind,
             minimized: false,
             fullscreen: None,
+            maximized: false,
+            decoration_height: title_height,
             floating_rect: seed,
             target_rect: seed,
             animation: None,
@@ -1318,11 +1369,7 @@ impl LayoutManager {
             resize: None,
             moving: false,
             needs_frame_callback: false,
-            visuals: crate::core::render::visual::WindowVisuals::resolve(
-                &state.core.config,
-                app_id,
-                title,
-            ),
+            visuals,
         };
         state.core.layout.windows.insert(id, managed);
         let index = state.core.layout.outputs.get_mut(&output).map(|layout| {
@@ -1345,9 +1392,9 @@ impl LayoutManager {
                 workspace.tiled.remove(index);
             }
         }
-        state.core.layout.windows.remove(&id);
-        let rect = clamp_to_hints(window, rect?);
-        return Some(rect.size);
+        let managed = state.core.layout.windows.remove(&id)?;
+        let rect = managed.clamp_rect(rect?);
+        return Some(managed.content_rect(rect).size);
     }
 
     /// Register a window as it maps. Returns its stable id.
@@ -1374,10 +1421,21 @@ impl LayoutManager {
             .map_or(LayoutKind::Tiling, |name| {
                 return state.core.layout.layout_kind(name);
             });
-        let size = window.geometry().size;
+        let visuals =
+            crate::core::render::visual::WindowVisuals::resolve(&state.core.config, app_id, title);
+        let title_height = crate::core::titlebar::height(window, &visuals);
+        let size = crate::core::titlebar::outer_size(window.geometry().size, title_height);
         let initial = if floating || layout_kind == LayoutKind::Floating {
             rule_size.map(|rule_size| {
-                return rule_initial_rect(state, window, output.as_ref(), rule_size, size);
+                let mut rect = rule_initial_rect(
+                    state,
+                    window,
+                    output.as_ref(),
+                    rule_size,
+                    window.geometry().size,
+                );
+                rect.size = crate::core::titlebar::outer_size(rect.size, title_height);
+                return rect;
             })
         } else {
             None
@@ -1405,7 +1463,7 @@ impl LayoutManager {
             None
         } else {
             output.as_ref().and_then(|output| {
-                let (min_size, max_size) = size_constraints(window);
+                let (min_size, max_size) = outer_constraints(window, title_height);
                 let entry = LayoutWindow {
                     id,
                     app_id: app_id.map(str::to_owned),
@@ -1430,6 +1488,8 @@ impl LayoutManager {
             layout_kind,
             minimized: false,
             fullscreen: None,
+            maximized: initially_maximized(window),
+            decoration_height: title_height,
             floating_rect: initial,
             target_rect: initial,
             animation: None,
@@ -1440,11 +1500,7 @@ impl LayoutManager {
             resize: None,
             moving: false,
             needs_frame_callback: false,
-            visuals: crate::core::render::visual::WindowVisuals::resolve(
-                &state.core.config,
-                app_id,
-                title,
-            ),
+            visuals,
         };
         manager.windows.insert(id, managed);
         manager.roots.insert(root.clone(), id);
@@ -1475,8 +1531,13 @@ impl LayoutManager {
         // into the space: the opening animation has to fade the window in at
         // its final slot, not at the centred fallback that the reflow would
         // reach one configure round-trip later.
-        let rect = if floating {
-            clamp_to_hints(window, initial)
+        let rect = if state.core.layout.windows[&id].maximized {
+            output
+                .as_ref()
+                .and_then(|output| return Self::work_area(state, output))
+                .unwrap_or(initial)
+        } else if floating {
+            state.core.layout.windows[&id].clamp_rect(initial)
         } else {
             let focused = if focus_on_map {
                 Some(id)
@@ -1486,21 +1547,28 @@ impl LayoutManager {
             output
                 .as_ref()
                 .and_then(|output| return Self::predict_rect(state, output, focused, id))
-                .map(|rect| return clamp_to_hints(window, rect))
-                .unwrap_or_else(|| return clamp_to_hints(window, initial))
+                .map(|rect| return state.core.layout.windows[&id].clamp_rect(rect))
+                .unwrap_or_else(|| return state.core.layout.windows[&id].clamp_rect(initial))
         };
         if let Some(managed) = state.core.layout.windows.get_mut(&id) {
             managed.target_rect = rect;
             // Floating windows keep `floating_rect` as their own geometry, and
             // a tiled window returns there when it starts floating, so both
             // open at the same rectangle.
-            managed.floating_rect = rect;
+            if !managed.maximized {
+                managed.floating_rect = rect;
+            }
         }
+        let content_location = state.core.layout.windows[&id].content_rect(rect).loc;
         state
             .core
             .space
-            .map_element(window.clone(), rect.loc, false);
-        state.core.layout.space_locations.insert(id, rect.loc);
+            .map_element(window.clone(), content_location, false);
+        state
+            .core
+            .layout
+            .space_locations
+            .insert(id, content_location);
         debug!(
             "mapped window {id} ({:?}) on {:?} at {rect:?} floating={floating} focus={focus_on_map}",
             app_id.unwrap_or(""),
@@ -1656,6 +1724,7 @@ impl LayoutManager {
             };
             if managed.is_tiled()
                 || managed.fullscreen.is_some()
+                || managed.maximized
                 || managed.drag_rect.is_some()
                 || managed.moving
                 || managed.resize.is_some()
@@ -1914,6 +1983,8 @@ impl LayoutManager {
                     Some(rect) if handles_fullscreen => from_layout_rect(*rect),
                     _ => output_rect,
                 }
+            } else if window.maximized {
+                Self::work_area(state, output).unwrap_or(area)
             } else if let Some(rect) = script_result
                 .as_ref()
                 .filter(|_| return window.layout_managed)
@@ -2068,7 +2139,7 @@ impl LayoutManager {
             }
             let identity = window_title_and_app_id(&window.window);
             let (app_id, title) = identity.as_pair();
-            let (min_size, max_size) = size_constraints(&window.window);
+            let (min_size, max_size) = window.outer_constraints();
             context_windows.push(LayoutWindow {
                 id,
                 app_id: app_id.map(str::to_owned),
@@ -2079,6 +2150,7 @@ impl LayoutManager {
                         && !window.moving
                         && window.resize.is_none()
                         && window.fullscreen.is_none()
+                        && !window.maximized
                     {
                         window.floating_rect
                     } else {
@@ -2132,7 +2204,7 @@ impl LayoutManager {
             (
                 window.fullscreen.is_some(),
                 window.layout_managed,
-                if window.fullscreen.is_some() {
+                if window.fullscreen.is_some() || window.maximized {
                     window.floating_rect
                 } else {
                     window.rect_at(Instant::now())
@@ -2199,6 +2271,49 @@ impl LayoutManager {
         set_fullscreen_mode(state, id, next);
         Self::relayout_dirty(state);
         state.core.queue_redraw_all();
+    }
+
+    /// Maximize or restore a window without changing workspace membership.
+    pub fn set_maximized(state: &mut State, id: u64, maximized: bool) -> bool {
+        let Some(managed) = state.core.layout.windows.get_mut(&id) else {
+            return false;
+        };
+        if maximized && !managed.can_maximize() {
+            return false;
+        }
+        if managed.maximized == maximized {
+            return true;
+        }
+        managed.maximized = maximized;
+        managed.moving = false;
+        if managed.resize.take().is_some() {
+            send_resize_configure(managed, managed.target_rect.size, false);
+        }
+        managed.drag_rect = None;
+        managed.drop_preview = None;
+        managed.animation = None;
+        let window = managed.window.clone();
+        if maximized {
+            Self::raise_floating(state, &window);
+        }
+        state.core.layout.invalidate_window(id);
+        state.core.layout.dirty_space = true;
+        state.core.ipc.invalidation.layout();
+        Self::relayout_dirty(state);
+        state.core.queue_redraw_all();
+        return true;
+    }
+
+    /// Toggle the target's maximized state; `None` selects the focused window.
+    pub fn toggle_maximized(state: &mut State, id: Option<u64>) {
+        let Some(id) = id.or_else(|| return focused_id(state)) else {
+            return;
+        };
+        let Some(managed) = state.core.layout.windows.get(&id) else {
+            return;
+        };
+        let maximized = !managed.maximized;
+        Self::set_maximized(state, id, maximized);
     }
 
     /// `toggle-windowed-fullscreen`: fullscreen xdg state, tiled geometry.
@@ -3249,7 +3364,7 @@ impl LayoutManager {
         let Some(managed) = state.core.layout.windows.get_mut(&id) else {
             return;
         };
-        if managed.fullscreen.is_some() || managed.minimized {
+        if managed.fullscreen.is_some() || managed.maximized || managed.minimized {
             return;
         }
         trace!(
@@ -3276,7 +3391,11 @@ impl LayoutManager {
         let Some(managed) = state.core.layout.by_window(window) else {
             return false;
         };
-        if managed.is_tiled() || managed.fullscreen.is_some() || managed.minimized {
+        if managed.is_tiled()
+            || managed.fullscreen.is_some()
+            || managed.maximized
+            || managed.minimized
+        {
             return false;
         }
         let id = managed.id;
@@ -3331,6 +3450,7 @@ impl LayoutManager {
         };
         if (!managed.is_tiled() || managed.moving)
             && managed.fullscreen.is_none()
+            && !managed.maximized
             && !managed.minimized
         {
             managed.floating_rect = rect;
@@ -3363,7 +3483,7 @@ impl LayoutManager {
         let Some(managed) = state.core.layout.windows.get_mut(&id) else {
             return false;
         };
-        if !managed.is_tiled() || managed.fullscreen.is_some() {
+        if !managed.is_tiled() || managed.fullscreen.is_some() || managed.maximized {
             return false;
         }
         let visual = managed.rect_at(now);
@@ -3393,7 +3513,11 @@ impl LayoutManager {
         let Some(managed) = state.core.layout.by_window(window) else {
             return;
         };
-        if managed.fullscreen.is_some() || managed.minimized || managed.drag_rect.is_none() {
+        if managed.fullscreen.is_some()
+            || managed.maximized
+            || managed.minimized
+            || managed.drag_rect.is_none()
+        {
             return;
         }
         let id = managed.id;
@@ -3491,7 +3615,7 @@ impl LayoutManager {
             return;
         };
         if let Some(managed) = state.core.layout.windows.get_mut(&id) {
-            if managed.fullscreen.is_some() || managed.minimized {
+            if managed.fullscreen.is_some() || managed.maximized || managed.minimized {
                 return;
             }
             managed.drag_rect = None;
@@ -3546,6 +3670,7 @@ impl LayoutManager {
             return false;
         };
         if managed.fullscreen.is_some()
+            || managed.maximized
             || managed.minimized
             || managed.is_tiled()
             || managed.drag_rect.is_some()
@@ -3569,8 +3694,14 @@ impl LayoutManager {
             anchor,
             origin,
             desired: rect.size,
-            committed: committed_size(&managed.window),
-            drawn: drawn_size(&managed.window),
+            committed: crate::core::titlebar::outer_size(
+                committed_size(&managed.window),
+                managed.title_bar_height(),
+            ),
+            drawn: crate::core::titlebar::outer_size(
+                drawn_size(&managed.window),
+                managed.title_bar_height(),
+            ),
             sent: None,
             end_since: None,
         });
@@ -3602,7 +3733,7 @@ impl LayoutManager {
             let Some(managed) = state.core.layout.windows.get_mut(&id) else {
                 return;
             };
-            if managed.fullscreen.is_some() || managed.minimized {
+            if managed.fullscreen.is_some() || managed.maximized || managed.minimized {
                 return;
             }
             // A fullscreen/minimize transition can have ended this resize
@@ -3719,13 +3850,16 @@ impl LayoutManager {
             let Some(managed) = state.core.layout.windows.get_mut(&id) else {
                 return;
             };
+            let title_height = managed.title_bar_height();
             let Some(resize) = &mut managed.resize else {
                 return;
             };
             // The client acks a configure on its next commit; that ack is the
             // only signal that the previous request landed.
-            resize.committed = committed_size(&managed.window);
-            resize.drawn = drawn_size(&managed.window);
+            resize.committed =
+                crate::core::titlebar::outer_size(committed_size(&managed.window), title_height);
+            resize.drawn =
+                crate::core::titlebar::outer_size(drawn_size(&managed.window), title_height);
             let size = resize.size();
             let ended = resize.end_since.is_some();
             // The layout reports the requested rectangle, anchored on the
@@ -4184,11 +4318,18 @@ fn apply_desired_scoped(
                 managed.fullscreen,
             )
         };
-        if fullscreen != Some(FullscreenMode::Fullscreen) {
+        if fullscreen != Some(FullscreenMode::Fullscreen)
+            && !state
+                .core
+                .layout
+                .windows
+                .get(&id)
+                .is_some_and(|managed| return managed.maximized)
+        {
             let Some(managed) = state.core.layout.windows.get(&id) else {
                 continue;
             };
-            rect = clamp_to_hints(&managed.window, rect);
+            rect = managed.clamp_rect(rect);
         }
         if rect.size.w <= 0 || rect.size.h <= 0 {
             continue;
@@ -4215,7 +4356,7 @@ fn apply_desired_scoped(
             if managed.resize.is_some() || managed.moving {
                 continue;
             }
-            if !managed.is_tiled() && managed.fullscreen.is_none() {
+            if !managed.is_tiled() && managed.fullscreen.is_none() && !managed.maximized {
                 managed.floating_rect = rect;
             }
         }
@@ -4295,7 +4436,7 @@ fn apply_targets(state: &mut State, targets: HashMap<u64, Rectangle<i32, Logical
         window.target_rect = target;
         // A fullscreen window keeps its floating rectangle so leaving
         // fullscreen returns it to where the user had put it.
-        if !window.is_tiled() && window.fullscreen.is_none() {
+        if !window.is_tiled() && window.fullscreen.is_none() && !window.maximized {
             window.floating_rect = target;
         }
         // A layout reflow can move and resize a window at once. niri runs a
@@ -4322,6 +4463,60 @@ fn apply_targets(state: &mut State, targets: HashMap<u64, Rectangle<i32, Logical
 }
 
 impl ManagedWindow {
+    fn set_visuals(&mut self, visuals: crate::core::render::visual::WindowVisuals) {
+        let previous = self.decoration_height;
+        self.visuals = visuals;
+        let current = crate::core::titlebar::height(&self.window, &self.visuals);
+        self.decoration_height = current;
+        let delta = current - previous;
+        self.floating_rect.size.h = self
+            .floating_rect
+            .size
+            .h
+            .saturating_add(delta)
+            .max(current + 1);
+        if !self.is_tiled() && self.fullscreen.is_none() && !self.maximized {
+            self.target_rect.size.h = self
+                .target_rect
+                .size
+                .h
+                .saturating_add(delta)
+                .max(current + 1);
+            self.animation = None;
+        }
+    }
+
+    /// Height reserved above client content, in logical pixels.
+    pub fn title_bar_height(&self) -> i32 {
+        if self.fullscreen.is_some() {
+            return 0;
+        }
+        return self.decoration_height;
+    }
+
+    /// Client geometry inside an outer allocation.
+    pub fn content_rect(&self, rect: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+        return crate::core::titlebar::content_rect(rect, self.title_bar_height());
+    }
+
+    /// Whether size hints allow maximize (restore always remains available).
+    pub fn can_maximize(&self) -> bool {
+        let (min, max) = size_constraints(&self.window);
+        return self.maximized || !hints_lock_size(min, max);
+    }
+
+    fn clamp_rect(&self, rect: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+        let height = self.title_bar_height();
+        let mut content = rect;
+        content.size.h = (content.size.h - height).max(1);
+        let mut clamped = clamp_to_hints(&self.window, content);
+        clamped.size = crate::core::titlebar::outer_size(clamped.size, height);
+        return clamped;
+    }
+
+    fn outer_constraints(&self) -> ((i32, i32), (i32, i32)) {
+        return outer_constraints(&self.window, self.title_bar_height());
+    }
     fn assign_output(
         &mut self,
         output: smithay::output::Output,
@@ -4553,14 +4748,17 @@ fn send_configure(
 ) -> Option<Serial> {
     let toplevel = managed.window.toplevel()?;
     let fullscreen = managed.fullscreen;
+    let maximized = managed.maximized;
+    let title_height = managed.title_bar_height();
+    let content_size = managed.content_rect(rect).size;
     // A window rule may ask this particular window for client-side
     // decorations: then no tiled state, so the client
     // keeps its own titlebar and rounded corners.
     let no_csd = managed.visuals.no_csd;
 
     toplevel.with_pending_state(|pending| {
-        pending.size = Some(Size::from((rect.size.w.max(1), rect.size.h.max(1))));
-        pending.bounds = bounds;
+        pending.size = Some(content_size);
+        pending.bounds = bounds.map(|size| return crate::core::titlebar::content_rect(Rectangle::from_size(size), title_height).size);
         // `prefer_no_csd` publishes the decoration globals, so a rule that
         // turns CSD back on for one window has to negotiate it explicitly.
         // Windows without such a rule keep whatever the client requested.
@@ -4580,6 +4778,11 @@ fn send_configure(
             pending.states.set(ToplevelState::Fullscreen);
         } else {
             pending.states.unset(ToplevelState::Fullscreen);
+        }
+        if maximized && fullscreen.is_none() {
+            pending.states.set(ToplevelState::Maximized);
+        } else {
+            pending.states.unset(ToplevelState::Maximized);
         }
         if focused {
             pending.states.set(ToplevelState::Activated);
@@ -4831,6 +5034,11 @@ fn rule_initial_rect(
     fallback: Size<i32, Logical>,
 ) -> Rectangle<i32, Logical> {
     let area = output.and_then(|output| return LayoutManager::layout_area(state, output));
+    let identity = window_title_and_app_id(window);
+    let (app_id, title) = identity.as_pair();
+    let visuals =
+        crate::core::render::visual::WindowVisuals::resolve(&state.core.config, app_id, title);
+    let title_height = crate::core::titlebar::height(window, &visuals);
     let (min, max) = size_constraints(window);
     let axis = |requested: Option<i32>, fallback: i32, limit: Option<i32>, min: i32, max: i32| {
         let mut value = requested.unwrap_or(fallback);
@@ -4857,13 +5065,14 @@ fn rule_initial_rect(
         axis(
             requested.height,
             fallback.h,
-            area.map(|area| return area.size.h),
+            area.map(|area| return area.size.h.saturating_sub(title_height).max(1)),
             min.1,
             max.1,
         ),
     ));
     let loc = area.map_or(Point::from((0, 0)), |area| {
-        return area.loc + Point::from(((area.size.w - size.w) / 2, (area.size.h - size.h) / 2));
+        let outer = crate::core::titlebar::outer_size(size, title_height);
+        return area.loc + Point::from(((area.size.w - outer.w) / 2, (area.size.h - outer.h) / 2));
     });
     return Rectangle::new(loc, size);
 }
@@ -4935,6 +5144,31 @@ fn clamp_to_hints(window: &Window, rect: Rectangle<i32, Logical>) -> Rectangle<i
     return Rectangle::new(rect.loc, Size::from((w.max(1), h.max(1))));
 }
 
+fn initially_maximized(window: &Window) -> bool {
+    let (min, max) = size_constraints(window);
+    return !hints_lock_size(min, max)
+        && window.toplevel().is_some_and(|toplevel| {
+            return toplevel.with_pending_state(|pending| {
+                return pending.states.contains(ToplevelState::Maximized);
+            });
+        });
+}
+
+fn outer_constraints(window: &Window, height: i32) -> ((i32, i32), (i32, i32)) {
+    let (mut min, mut max) = size_constraints(window);
+    min.1 = if min.1 > 0 {
+        min.1.saturating_add(height)
+    } else if height > 0 {
+        height + 1
+    } else {
+        0
+    };
+    if max.1 > 0 {
+        max.1 = max.1.saturating_add(height);
+    }
+    return (min, max);
+}
+
 fn size_constraints(window: &Window) -> ((i32, i32), (i32, i32)) {
     let Some(surface) = window.wl_surface() else {
         return ((0, 0), (0, 0));
@@ -4997,6 +5231,7 @@ mod tests {
     mod floating;
     mod incremental;
     mod regression;
+    mod titlebar;
     mod window_size;
 
     use super::*;

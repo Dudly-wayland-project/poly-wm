@@ -224,6 +224,7 @@ millihertz.
   "is_floating": false,
   "is_layout_managed": true,
   "is_minimized": false,
+  "is_maximized": false,
   "fullscreen": null,
   "output": "eDP-1",
   "workspace": 1
@@ -239,6 +240,7 @@ millihertz.
 | `is_floating` | bool | Whether the window uses floating geometry and interactions. True for floating-layout participants and independent floating windows; independent of fullscreen. |
 | `is_layout_managed` | bool, or absent | Whether the window participates in its workspace layout. Current compositors always send a bool. Older compositors omit this field; infer `!is_floating` in that case. |
 | `is_minimized` | bool | Whether the window is minimized. It keeps its `workspace` and `is_floating`, but the layout does not place it and it is not drawn. Omitted by older compositors, so treat a missing field as `false`. |
+| `is_maximized` | bool | Whether the window is maximized to the output work area. Keeps workspace, layout membership and floating restore geometry. Defaults to `false` when reading an older compositor. Retained while fullscreen temporarily overrides its geometry. |
 | `fullscreen` | `"Fullscreen"`, `"Windowed"` or null | Fullscreen mode. `"Windowed"` means the client believes it is fullscreen while the layout still places it. |
 | `output` | string or null | Output the window is on. |
 | `workspace` | integer or null | 1-based workspace index in that output's stack. |
@@ -523,6 +525,7 @@ Actions with fields:
 | `{"FocusWorkspace":{"index":2}}` | Focus workspace 2 (1-based), creating it if needed. |
 | `{"FocusWindow":{"id":3}}` | Focus a window by id. Ids are valid only while this compositor process runs. |
 | `{"MinimizeWindow":{"id":3}}` or `{"MinimizeWindow":{}}` | Minimize a window by id, or the focused window. |
+| `{"ToggleMaximized":{"id":3}}` or `{"ToggleMaximized":{}}` | Maximize or restore a window by id, or the focused window. CLI: `poly msg action toggle-maximized [id]`. |
 | `{"RestoreWindow":{"id":3}}` or `{"RestoreWindow":{}}` | Restore and focus a window by id, or the most recently minimized window of the active workspace. |
 | `{"MoveWindowToWorkspace":{"index":2}}` | Move the focused window to workspace 2 and follow it. |
 | `{"LayoutAction":{"name":"focus-left","args":[]}}` | Invoke an action declared by the active workspace's JavaScript layout. |
@@ -604,6 +607,10 @@ after a client has missed events.
 | `OutputRemoved` | `{"name":"eDP-1"}` | An output disappeared. |
 | `OutputChanged` | `{"output":Output}` | The output's mode, scale, position or other reported properties changed. |
 | `ConfigLoaded` | `{"failed":false}` | A configuration load finished. `true` means the file had errors: on reload the previous configuration stays active, and at startup the built-in defaults remain in use. |
+
+Maximize and restore emit `WindowOpenedOrChanged` with `is_maximized`; they do
+not change `is_floating` or emit a separate maximize event. Existing event
+variants and action spellings remain unchanged.
 
 `WindowOpenedOrChanged` excludes the focus flag. A focus change is a separate
 `WindowFocusChanged`; a window that starts floating also produces

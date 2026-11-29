@@ -152,6 +152,8 @@ pub struct WindowVisuals {
     pub shader_path: Option<String>,
     /// Whether the window should be asked to use CSD.
     pub no_csd: bool,
+    /// Resolved title bar style and per-window visibility policy.
+    pub title_bar: poly_config::TitleBar,
 }
 
 impl Default for WindowVisuals {
@@ -166,6 +168,7 @@ impl Default for WindowVisuals {
             blur: None,
             shader_path: None,
             no_csd: true,
+            title_bar: poly_config::TitleBar::default(),
         };
     }
 }
@@ -206,6 +209,13 @@ impl WindowVisuals {
         let shader_path = rule
             .and_then(|rule| return rule.window_shader.clone())
             .or_else(|| return general.window_shader.clone());
+        let mut title_bar = general.title_bar.clone();
+        if let Some(mode) = rule.and_then(|rule| return rule.title_bar) {
+            title_bar.mode = mode;
+        }
+        if let Some(buttons) = rule.and_then(|rule| return rule.title_bar_buttons.as_ref()) {
+            title_bar.buttons = buttons.clone();
+        }
 
         return WindowVisuals {
             radius: CornerRadius::from(radius as f32),
@@ -231,6 +241,7 @@ impl WindowVisuals {
             }),
             shader_path,
             no_csd,
+            title_bar,
         };
     }
 

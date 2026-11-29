@@ -712,6 +712,9 @@ fn print_windows(windows: &[poly_ipc::Window]) {
                 flags.push_str(" layout-managed");
             }
         }
+        if window.is_maximized {
+            flags.push_str(" maximized");
+        }
         match window.fullscreen {
             Some(poly_ipc::FullscreenMode::Fullscreen) => flags.push_str(" fullscreen"),
             Some(poly_ipc::FullscreenMode::Windowed) => flags.push_str(" windowed-fullscreen"),

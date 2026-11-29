@@ -15,6 +15,9 @@ mod error;
 pub mod glob;
 mod js;
 mod locate;
+mod titlebar;
+
+pub use titlebar::{TitleBar, TitleBarButton, TitleBarButtonPosition, TitleBarMode};
 
 pub use poly_ipc::LayoutKind;
 

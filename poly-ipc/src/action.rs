@@ -89,6 +89,12 @@ pub enum Action {
     ToggleFullscreen,
     /// Toggle the focused window between windowed and windowed-fullscreen.
     ToggleWindowedFullscreen,
+    /// Toggle maximum usable output size, preserving layout membership.
+    ToggleMaximized {
+        /// Stable window id; `None` selects the focused window.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
 
     /// Switch the current output to a named layout.
     SetLayout {
@@ -163,6 +169,7 @@ impl Action {
             Action::ToggleFloating => "toggle-floating",
             Action::ToggleFullscreen => "toggle-fullscreen",
             Action::ToggleWindowedFullscreen => "toggle-windowed-fullscreen",
+            Action::ToggleMaximized { .. } => "toggle-maximized",
             Action::SetLayout { .. } => "set-layout",
             Action::CycleLayout => "cycle-layout",
             Action::FocusWorkspaceUp => "focus-workspace-up",
@@ -250,6 +257,9 @@ impl Action {
             "restore-window" => Action::RestoreWindow {
                 id: optional_window_id_arg(name, rest)?,
             },
+            "toggle-maximized" => Action::ToggleMaximized {
+                id: optional_window_id_arg(name, rest)?,
+            },
             "layout-action" => {
                 let Some((action, args)) = rest.split_first() else {
                     return Err(InvalidAction {
@@ -298,6 +308,7 @@ const ARGLESS_ACTIONS: &[Action] = &[
     Action::ToggleFloating,
     Action::ToggleFullscreen,
     Action::ToggleWindowedFullscreen,
+    Action::ToggleMaximized { id: None },
     Action::CycleLayout,
     Action::FocusWorkspaceUp,
     Action::FocusWorkspaceDown,
@@ -525,6 +536,25 @@ mod tests {
             );
         };
         assert_eq!(parse(&["close-window"]).unwrap(), Action::CloseWindow);
+        assert_eq!(
+            parse(&["toggle-maximized"]).unwrap(),
+            Action::ToggleMaximized { id: None }
+        );
+        assert_eq!(
+            parse(&["toggle-maximized", "12"]).unwrap(),
+            Action::ToggleMaximized { id: Some(12) }
+        );
+        for args in [
+            &["toggle-maximized", "invalid"][..],
+            &["toggle-maximized", "1", "2"][..],
+        ] {
+            assert!(parse(args).is_err());
+        }
+        for id in [None, Some(12)] {
+            let action = Action::ToggleMaximized { id };
+            let json = serde_json::to_string(&action).unwrap();
+            assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), action);
+        }
         assert_eq!(
             parse(&["spawn", "foot", "-e", "htop"]).unwrap(),
             Action::Spawn {

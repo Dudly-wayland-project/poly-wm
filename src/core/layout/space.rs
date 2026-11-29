@@ -31,10 +31,13 @@ fn placements(state: &State, now: Instant) -> Vec<(u64, Point<i32, Logical>)> {
             .layout
             .windows_on_output(output, &view, now, &state.core.space)
         {
-            let entry = (placed.managed.id, placed.rect.loc);
+            let entry = (
+                placed.managed.id,
+                placed.managed.content_rect(placed.rect).loc,
+            );
             if placed.managed.fullscreen == Some(FullscreenMode::Fullscreen) {
                 fullscreen.push(entry);
-            } else if placed.managed.is_tiled() {
+            } else if placed.managed.is_tiled() && !placed.managed.maximized {
                 tiled.push(entry);
             } else {
                 floating.push(entry);
@@ -53,7 +56,7 @@ fn placements(state: &State, now: Instant) -> Vec<(u64, Point<i32, Logical>)> {
         .windows
         .values()
         .filter(|window| return !window.minimized && !known.contains(&window.id))
-        .map(|window| return (window.id, window.rect_at(now).loc))
+        .map(|window| return (window.id, window.content_rect(window.rect_at(now)).loc))
         .collect::<Vec<_>>();
     fallback.sort_unstable_by_key(|(id, _)| return *id);
     tiled.extend(fallback);

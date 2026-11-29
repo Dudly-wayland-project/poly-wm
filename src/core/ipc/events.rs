@@ -165,6 +165,7 @@ fn window(state: &State, id: u64, focused: Option<u64>) -> Option<Window> {
         is_floating: !snapshot.tiled,
         is_layout_managed: Some(snapshot.layout_managed),
         is_minimized: snapshot.minimized,
+        is_maximized: snapshot.maximized,
         fullscreen: snapshot.fullscreen.map(fullscreen_of),
         output: snapshot.output.map(|output| return output.name()),
         // 1-based on the wire.
@@ -408,6 +409,7 @@ fn same_window(a: &Window, b: &Window) -> bool {
         && a.is_floating == b.is_floating
         && a.is_layout_managed == b.is_layout_managed
         && a.is_minimized == b.is_minimized
+        && a.is_maximized == b.is_maximized
         && a.fullscreen == b.fullscreen
         && a.output == b.output
         && a.workspace == b.workspace;

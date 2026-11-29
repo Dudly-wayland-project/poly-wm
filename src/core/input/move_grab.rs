@@ -89,7 +89,7 @@ impl MoveGrab {
     ) -> Option<Self> {
         let (rect, tiled, output) = {
             let managed = state.core.layout.by_window(window)?;
-            if managed.fullscreen.is_some() {
+            if managed.fullscreen.is_some() || managed.maximized {
                 return None;
             }
             (
@@ -134,7 +134,7 @@ impl MoveGrab {
             .layout
             .by_window(&self.window)
             .is_none_or(|managed| {
-                return managed.fullscreen.is_some() || managed.minimized;
+                return managed.fullscreen.is_some() || managed.maximized || managed.minimized;
             })
         {
             self.mode = MoveMode::Ignore;
@@ -146,6 +146,7 @@ impl MoveGrab {
                 return;
             }
             self.started = true;
+            state.core.titlebars.last_click = None;
             match &mut self.mode {
                 MoveMode::Tiled { slot, floated } => {
                     // The window leaves `ctx.windows` and the layout reflows once;
@@ -228,7 +229,7 @@ impl MoveGrab {
             .layout
             .by_window(&self.window)
             .is_none_or(|managed| {
-                return managed.fullscreen.is_some() || managed.minimized;
+                return managed.fullscreen.is_some() || managed.maximized || managed.minimized;
             })
         {
             return;

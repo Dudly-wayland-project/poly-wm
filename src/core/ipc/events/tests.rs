@@ -9,6 +9,23 @@ use super::*;
 use crate::core::test_support::{headless, load_programs, mapped_window};
 
 #[test]
+fn maximizing_and_restoring_replay_without_membership_changes() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peer, window) = mapped_window(&mut display, &mut state);
+    let id = state.core.layout.by_window(&window).unwrap().id;
+    resync(&mut state);
+    let mut replica = state.core.ipc.events.clone();
+    let workspace = replica.windows.window(id).unwrap().workspace;
+    for maximized in [true, false] {
+        assert!(LayoutManager::set_maximized(&mut state, id, maximized));
+        let changes = replay(&mut state, &mut replica);
+        assert!(changes.iter().any(|event| return matches!(event, Event::WindowOpenedOrChanged { window } if window.id == id && window.is_maximized == maximized)));
+        assert_eq!(replica.windows.window(id).unwrap().workspace, workspace);
+        assert!(!replica.windows.window(id).unwrap().is_floating);
+    }
+}
+
+#[test]
 fn floating_layout_reload_and_membership_replay_to_live_state() {
     let (_event_loop, mut display, mut state) = headless();
     let (_first_peer, first) = mapped_window(&mut display, &mut state);
@@ -394,6 +411,7 @@ fn sample_window(id: u64) -> Window {
         is_floating: false,
         is_layout_managed: Some(true),
         is_minimized: false,
+        is_maximized: false,
         fullscreen: None,
         output: Some("headless".to_owned()),
         workspace: Some(1),

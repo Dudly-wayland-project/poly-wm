@@ -43,6 +43,14 @@ config({
     // mod_key: "Super",
     gap: 8,                      // space between windows and the output edges
     prefer_no_csd: true,         // ask clients to use server-side decorations
+    // Native frame with GTK icon-theme controls. "negotiated" avoids adding
+    // a second title bar when a client keeps its own header bar.
+    title_bar: {
+      mode: "off",              // off / negotiated / on / forced
+      height: 28,
+      button_position: "right", // or "left"
+      buttons: ["minimize", "maximize", "close"], // title towards outside edge
+    },
     border: {
       width: 2,
       radius: 8,

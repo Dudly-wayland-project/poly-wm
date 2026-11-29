@@ -177,6 +177,8 @@ pub struct General {
     pub animations: Animations,
     /// Window decorations drawn by the compositor.
     pub border: Border,
+    /// Server-side title bar drawn inside the window allocation.
+    pub title_bar: crate::TitleBar,
     /// Drop shadow drawn behind windows.
     pub shadow: Shadow,
     /// Background blur.
@@ -209,6 +211,7 @@ impl Default for General {
             gap: 8,
             animations: Animations::default(),
             border: Border::default(),
+            title_bar: crate::TitleBar::default(),
             shadow: Shadow::default(),
             blur: Blur::default(),
             opacity: 1.0,
@@ -929,6 +932,10 @@ pub struct LayoutInfo {
 /// fields are resolved per window when it maps.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WindowRule {
+    /// Override the title bar visibility policy for this window.
+    pub title_bar: Option<crate::TitleBarMode>,
+    /// Replace the title bar button list for this window.
+    pub title_bar_buttons: Option<Vec<crate::TitleBarButton>>,
     /// Glob matched against the window's `app_id`.
     pub app_id: Option<String>,
     /// Glob matched against the window title.

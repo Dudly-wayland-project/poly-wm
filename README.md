@@ -23,6 +23,9 @@ configuration is a JavaScript file that is watched and reloaded as it is edited.
   built-in column fallback when a script fails. See
   [Layouts](docs/config.md#layouts) and the
   [examples](docs/examples/).
+- **Native title bars.** Optional server-side frames with GTK icon-theme
+  controls, drag and resize, maximize/restore, window-rule overrides and live
+  reload. See [Native title bar](docs/config.md#native-title-bar).
 
 ## Documentation
 

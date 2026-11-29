@@ -24,6 +24,7 @@ pub mod output;
 pub mod popups;
 pub mod redraw;
 pub mod render;
+pub mod titlebar;
 pub mod ui;
 pub mod window;
 
@@ -160,6 +161,8 @@ pub struct Core {
     pub bind_repeat_timer: Option<RegistrationToken>,
     /// The event loop, for arming the binding repeat timer.
     pub event_loop_handle: LoopHandle<'static, State>,
+    /// Native title bar pixels and pointer interaction state.
+    pub titlebars: titlebar::raster::Cache,
     /// The IPC server: the socket, the connected clients and the event-stream
     /// baseline.
     pub ipc: crate::core::ipc::IpcServer,
@@ -649,6 +652,7 @@ impl Core {
             grab_cancelled: false,
             bind_repeat_timer: None,
             event_loop_handle: event_loop.handle(),
+            titlebars: titlebar::raster::Cache::new(&event_loop.handle())?,
             ipc: crate::core::ipc::IpcServer::default(),
             scroll_tracker_horizontal: ScrollTracker::new(120),
             scroll_tracker_vertical: ScrollTracker::new(120),
@@ -797,13 +801,11 @@ impl Core {
             return Some(hit);
         }
 
-        if let Some((window, window_location)) = self.space.element_under(location) {
-            let local = location - window_location.to_f64();
-            if let Some((surface, surface_location)) =
-                window.surface_under(local, WindowSurfaceType::ALL)
-            {
-                return Some((surface, (surface_location + window_location).to_f64()));
-            }
+        if let Some(hit) = titlebar::input::window_at(self, location) {
+            return match hit.target {
+                titlebar::input::Target::Surface(surface, origin) => Some((surface, origin)),
+                titlebar::input::Target::Frame { .. } => None,
+            };
         }
 
         if covers_top {

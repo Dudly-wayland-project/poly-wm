@@ -494,6 +494,9 @@ pub struct Window {
     /// place it until it is restored. Focusing it restores it.
     #[serde(default)]
     pub is_minimized: bool,
+    /// Whether the window occupies its output's usable area, with decorations.
+    #[serde(default)]
+    pub is_maximized: bool,
     /// Fullscreen mode, when the window is fullscreen.
     #[serde(default)]
     pub fullscreen: Option<FullscreenMode>,
@@ -794,6 +797,7 @@ mod tests {
             is_floating: false,
             is_layout_managed: Some(true),
             is_minimized: false,
+            is_maximized: false,
             fullscreen: None,
             output: Some("winit".into()),
             workspace: Some(1),
@@ -838,6 +842,7 @@ mod tests {
         assert_eq!(window.title, None);
         assert_eq!(window.workspace, None);
         assert!(!window.is_minimized);
+        assert!(!window.is_maximized);
         assert_eq!(window.is_layout_managed, None);
         let line = r#"{"WindowOpenedOrChanged":{"window":{"id":1,"is_focused":false,"is_floating":false}}}"#;
         assert!(serde_json::from_str::<Event>(line).is_ok());

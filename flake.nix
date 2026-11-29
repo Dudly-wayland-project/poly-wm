@@ -32,6 +32,7 @@
           libdrm
           libxkbcommon
           libdisplay-info
+          glib
         ];
 
       runtimeDependencies =

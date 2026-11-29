@@ -163,6 +163,7 @@ pub fn apply_config(
     state.core.config_includes = includes;
     state.core.layout.set_config(&config, layout_programs);
     state.core.config = config;
+    state.core.titlebars.invalidate();
     let mod_key = state
         .core
         .config

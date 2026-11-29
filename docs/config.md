@@ -147,6 +147,7 @@ config({
   general: {
     mod_key: "Super",
     prefer_no_csd: true,
+    title_bar: { mode: "negotiated" },
     gap: 8,
     opacity: 1.0,
     window_shader: "shaders/window.frag",
@@ -174,10 +175,85 @@ config({
 | --- | --- | --- |
 | `mod_key` | backend-dependent | Modifier that `Mod` refers to in bindings. Defaults to Super on the DRM/headless backend and Alt in a nested winit session. Values: `"ctrl"`/`"control"`, `"shift"`, `"alt"`, `"super"`/`"win"`, `"iso-level3-shift"`/`"mod5"`, `"iso-level5-shift"`/`"mod3"`. |
 | `prefer_no_csd` | `true` | Advertise server-side decorations to clients. With `false` the decoration globals are hidden and clients keep their own decorations. |
+| `title_bar` | `{ mode: "off", … }` | Native title bar and window controls; see below. |
 | `gap` | `8` | Gap in logical pixels. Layer-shell exclusive zones and this inset define the layout work area; layouts normally use `ctx.gap` between windows. Range: 0-512. |
 | `opacity` | `1.0` | Default window opacity. Range: 0.0-1.0. |
 | `window_shader` | unset | Path to a GLSL fragment shader used for every window. Relative paths resolve against the root `config.js`, not an included file. |
 | `enable_overlay_planes` | `false` | Let the DRM backend hand elements to overlay planes instead of compositing them onto the primary plane. Off by default: plane behaviour varies by driver and a misbehaving plane shows up as flicker or a stuck strip rather than an error. Enable it to experiment on a known-good machine. Only meaningful on the native backend; ignored when nested under another compositor. |
+
+### Native title bar
+
+```js
+config({
+  general: {
+    prefer_no_csd: true,
+    title_bar: {
+      mode: "negotiated",
+      height: 28,
+      font: "sans-serif",
+      font_size: 13,
+      button_position: "right",
+      buttons: ["minimize", "maximize", "close"],
+    },
+  },
+});
+```
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `mode` | `"off"` | `"off"` hides the bar; `"negotiated"` shows it only after an explicit server-side decoration agreement; `"on"` also shows it when no preference is known, while respecting client-side decoration preferences; `"forced"` always adds it. Fullscreen hides it in every mode. |
+| `height` | `28` | Height in logical pixels, integer 16–128. |
+| `font` | `"sans-serif"` | Title font family, with system font fallback. |
+| `font_size` | `13` | Font size in logical pixels, integer 6–64. |
+| `button_position` | `"right"` | `"left"` or `"right"`. |
+| `buttons` | `["minimize", "maximize", "close"]` | Controls ordered from the title towards the outside edge. No duplicates; `[]` hides all controls. Narrow frames retain the outermost controls first. |
+| `background` | `"#292933"` | Focused bar background. |
+| `background_unfocused` | `"#1a1a1f"` | Unfocused bar background. |
+| `text` | `"#e8e8ea"` | Focused title and symbolic icon colour. |
+| `text_unfocused` | `"#8a8a92"` | Unfocused title and symbolic icon colour. |
+| `hover` | `"#ffffff23"` | Hovered control background. |
+| `pressed` | `"#00000050"` | Pressed control background while the pointer remains over it. |
+| `close_hover` | `"#c43737"` | Hovered close control background. |
+
+Use `"negotiated"` to avoid duplicate title bars. Poly cannot generally remove
+GTK/Libadwaita header bars that applications draw inside their own content.
+`"forced"` deliberately adds a frame even to those clients. `no_csd: false`
+suppresses the native bar except in forced mode. Decoration globals are chosen
+at startup by `prefer_no_csd`; changing that setting requires a restart for
+clients to discover different globals. Title bar styles and per-window
+overrides apply on configuration reload.
+
+Drag the title to move a floating window or use the configured tiled drag
+policy. Double-click the title to maximize or restore. Floating frames also
+support edge and corner resizing. Buttons act on release over the same control
+of the window pressed; moving away cancels the action. Minimize works for both
+tiled and floating windows and keeps their place in the workspace.
+
+Maximize fills the output's work area after layer-shell reservations, without
+the layout gap, and keeps the native title bar. Restore preserves workspace
+membership, tiled order and a floating window's saved rectangle. A tiled
+window returns to its current layout. Fixed-size windows cannot maximize.
+Fullscreen temporarily hides the frame and restores the prior maximized state
+on exit. `toggle-maximized` also works as a keybinding or IPC action.
+
+The controls use the current GTK **icon theme**, independently of the GTK CSS
+theme. With the default `desktop-settings` build feature, Poly checks the
+Settings portal, then an explicit `org.gnome.desktop.interface icon-theme`
+GSettings value. It then checks GTK 4 and GTK 3 `settings.ini` files in XDG
+configuration locations. Without `desktop-settings`, the file-based lookup
+still works. Theme changes and edits to used icon files are checked about every
+two seconds in the background. SVG/PNG icons are resolved through the theme's
+sizes and inheritance, then Adwaita, hicolor and system fallbacks. Symbolic
+icons use the title colour; regular icons retain their colours. Missing or
+invalid icons use built-in controls. Fonts, files and desktop settings are
+handled off the compositor thread. The first frame immediately shows the bar
+and built-in controls while the title and theme icons load. Resizing and theme
+changes retain the previous raster until its replacement is ready.
+
+Layout rectangles include the title bar. Client configure sizes and window
+size rules describe the content area; Poly adds or subtracts the frame height
+at the boundary. Turning the bar on or changing its height preserves floating
+content sizes. Borders, shadows and window opacity apply to the whole frame.
 
 ### Scan-out
 
@@ -610,6 +686,7 @@ Actions without arguments:
 | `move-window-left`, `move-window-right`, `move-window-up`, `move-window-down` | Move the focused window in the layout. |
 | `toggle-floating` | Toggle the focused window between layout participation and independent floating. |
 | `toggle-fullscreen` | Toggle compositor-managed fullscreen. |
+| `toggle-maximized` | Maximize or restore the focused window; `{ toggle_maximized: 3 }` targets an id and `{ toggle_maximized: true }` targets focus. |
 | `toggle-windowed-fullscreen` | Toggle the client's fullscreen state while the layout still places it. |
 | `cycle-layout` | Switch the active workspace to the next configured layout. |
 | `focus-workspace-up`, `focus-workspace-down` | Move through the output's workspace stack. |
@@ -760,6 +837,8 @@ window_rule({
 | `shadow` | bool | Enable or disable the window shadow. |
 | `opacity` | number | Window opacity, 0.0-1.0. |
 | `no_csd` | bool | Ask for server-side decorations (`true`) or let the client keep its own (`false`). Only effective while `general.prefer_no_csd` exposes the decoration globals. |
+| `title_bar` | string | Override `general.title_bar.mode`: `"off"`, `"negotiated"`, `"on"` or `"forced"`. |
+| `title_bar_buttons` | string array | Override the title bar controls, in title-to-edge order; `[]` hides them. |
 | `window_shader` | string | Per-window GLSL fragment shader, overriding `general.window_shader`. Relative to the root `config.js`. |
 
 `size.width` and `size.height` must be integers from 1 to 2147483647; an empty

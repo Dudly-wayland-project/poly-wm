@@ -55,6 +55,8 @@ libc = "0.2.189"
 xcursor = "0.3.11"
 glam = "0.33"
 ab_glyph = "0.2"
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+gio = { version = "0.21", optional = true }
 smithay-drm-extras.workspace = true
 poly-config = { path = "poly-config" }
 poly-ipc = { path = "poly-ipc" }
@@ -86,4 +88,6 @@ lto = "thin"
 opt-level = 2
 
 [features]
+default = ["desktop-settings"]
 dbus = ["dep:zbus"]
+desktop-settings = ["dep:zbus", "dep:gio"]

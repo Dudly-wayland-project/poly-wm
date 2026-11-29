@@ -578,6 +578,8 @@ pub enum OutputElements<R: PolyRenderer> {
     Shader(ShaderElement),
     /// A Toast.
     Toast(MemoryRenderBufferRenderElement<R>),
+    /// Native title bar, clipped to its workspace card.
+    TitleBar(CropRenderElement<MemoryRenderBufferRenderElement<R>>),
     /// A baked snapshot of a closed window, fading out.
     Closing(ClosingRenderElement),
 }
@@ -593,6 +595,7 @@ impl<R: PolyRenderer> std::fmt::Debug for OutputElements<R> {
             Self::XrayCapture(_) => "XrayCapture",
             Self::Shader(_) => "Shader",
             Self::Toast(_) => "Toast",
+            Self::TitleBar(_) => "TitleBar",
             Self::Closing(_) => "Closing",
         };
         return f.debug_tuple("OutputElements").field(&name).finish();
@@ -610,6 +613,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
             Self::XrayCapture(element) => Element::id(element),
             Self::Shader(element) => Element::id(element),
             Self::Toast(element) => Element::id(element),
+            Self::TitleBar(element) => Element::id(element),
             Self::Closing(element) => Element::id(element),
         };
     }
@@ -624,6 +628,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
             Self::XrayCapture(element) => Element::current_commit(element),
             Self::Shader(element) => Element::current_commit(element),
             Self::Toast(element) => Element::current_commit(element),
+            Self::TitleBar(element) => Element::current_commit(element),
             Self::Closing(element) => Element::current_commit(element),
         };
     }
@@ -638,6 +643,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
             Self::XrayCapture(element) => Element::src(element),
             Self::Shader(element) => Element::src(element),
             Self::Toast(element) => Element::src(element),
+            Self::TitleBar(element) => Element::src(element),
             Self::Closing(element) => Element::src(element),
         };
     }
@@ -652,6 +658,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
             Self::XrayCapture(element) => Element::transform(element),
             Self::Shader(element) => Element::transform(element),
             Self::Toast(element) => Element::transform(element),
+            Self::TitleBar(element) => Element::transform(element),
             Self::Closing(element) => Element::transform(element),
         };
     }
@@ -666,6 +673,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
             Self::XrayCapture(element) => Element::geometry(element, scale),
             Self::Shader(element) => Element::geometry(element, scale),
             Self::Toast(element) => Element::geometry(element, scale),
+            Self::TitleBar(element) => Element::geometry(element, scale),
             Self::Closing(element) => Element::geometry(element, scale),
         };
     }
@@ -684,6 +692,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
             Self::XrayCapture(element) => element.damage_since(scale, commit),
             Self::Shader(element) => element.damage_since(scale, commit),
             Self::Toast(element) => element.damage_since(scale, commit),
+            Self::TitleBar(element) => element.damage_since(scale, commit),
             Self::Closing(element) => element.damage_since(scale, commit),
         };
     }
@@ -698,6 +707,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
             Self::XrayCapture(element) => Element::opaque_regions(element, scale),
             Self::Shader(element) => Element::opaque_regions(element, scale),
             Self::Toast(element) => Element::opaque_regions(element, scale),
+            Self::TitleBar(element) => Element::opaque_regions(element, scale),
             Self::Closing(element) => Element::opaque_regions(element, scale),
         };
     }
@@ -712,6 +722,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
             Self::XrayCapture(element) => Element::alpha(element),
             Self::Shader(element) => Element::alpha(element),
             Self::Toast(element) => Element::alpha(element),
+            Self::TitleBar(element) => Element::alpha(element),
             Self::Closing(element) => Element::alpha(element),
         };
     }
@@ -726,6 +737,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
             Self::XrayCapture(element) => Element::kind(element),
             Self::Shader(element) => Element::kind(element),
             Self::Toast(element) => Element::kind(element),
+            Self::TitleBar(element) => Element::kind(element),
             Self::Closing(element) => Element::kind(element),
         };
     }
@@ -766,6 +778,9 @@ where
                 RenderElement::<R>::draw(element, frame, src, dst, damage, opaque_regions, cache)
             }
             Self::Toast(element) => {
+                RenderElement::<R>::draw(element, frame, src, dst, damage, opaque_regions, cache)
+            }
+            Self::TitleBar(element) => {
                 RenderElement::<R>::draw(element, frame, src, dst, damage, opaque_regions, cache)
             }
             // GL-only elements: go through the inner `GlesFrame`.
@@ -811,6 +826,7 @@ where
             Self::Window(element) => element.underlying_storage(renderer),
             Self::Cursor(element) => element.underlying_storage(renderer),
             Self::Toast(element) => element.underlying_storage(renderer),
+            Self::TitleBar(element) => element.underlying_storage(renderer),
             _ => None,
         };
     }

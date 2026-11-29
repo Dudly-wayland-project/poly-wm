@@ -311,6 +311,7 @@ mod tests {
             is_floating: false,
             is_layout_managed: Some(true),
             is_minimized: false,
+            is_maximized: false,
             fullscreen: None,
             output: Some("winit".into()),
             workspace: Some(1),

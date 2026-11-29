@@ -325,6 +325,8 @@ fn on_pointer_motion<B: InputBackend>(state: &mut State, event: &B::PointerMotio
     pointer.frame(state);
     reset_cursor_off_surface(state, &pointer);
 
+    crate::core::titlebar::input::motion(state);
+
     // We draw the cursor ourselves, so a move repaints every output: the old
     // position has to be erased and the new one drawn.
     state.core.queue_redraw_all();
@@ -376,6 +378,7 @@ fn on_pointer_motion_absolute<B: InputBackend>(
     );
     pointer.frame(state);
     reset_cursor_off_surface(state, &pointer);
+    crate::core::titlebar::input::motion(state);
     state.core.queue_redraw_all();
 }
 
@@ -418,6 +421,7 @@ fn on_pointer_button<B: InputBackend>(state: &mut State, event: &B::PointerButto
     // ends here — the release never reaches the grab itself.
     if !pressed && state.core.suppressed_buttons.remove(&button_code) {
         end_drag_grab(state, serial, time);
+        crate::core::titlebar::input::motion(state);
         pointer.frame(state);
         return;
     }
@@ -443,6 +447,11 @@ fn on_pointer_button<B: InputBackend>(state: &mut State, event: &B::PointerButto
             pointer.frame(state);
             return;
         }
+    }
+
+    if crate::core::titlebar::input::button(state, button_code, pressed, serial) {
+        pointer.frame(state);
+        return;
     }
 
     pointer.button(
@@ -990,11 +999,8 @@ fn focus_under_location(state: &mut State, location: Point<f64, Logical>, serial
         return;
     }
 
-    let window = state
-        .core
-        .space
-        .element_under(location)
-        .map(|(window, _)| return window.clone());
+    let window =
+        crate::core::titlebar::input::window_at(&state.core, location).map(|hit| return hit.window);
     if let Some(window) = window {
         let surface = window
             .wl_surface()

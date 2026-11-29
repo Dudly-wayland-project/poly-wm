@@ -45,6 +45,7 @@ These pkg-config modules are required at build time:
 | `libdrm` | DRM/KMS output handling |
 | `xkbcommon` | Keyboard layouts and key handling |
 | `libdisplay-info` | EDID and display mode information |
+| `gio-2.0`, `glib-2.0`, `gobject-2.0` | GTK icon-theme settings with the default `desktop-settings` feature |
 
 ### Debian and Ubuntu
 
@@ -52,7 +53,7 @@ These pkg-config modules are required at build time:
 sudo apt update
 sudo apt install build-essential pkg-config \
     libwayland-dev libinput-dev libudev-dev libseat-dev \
-    libgbm-dev libdrm-dev libxkbcommon-dev libdisplay-info-dev
+    libgbm-dev libdrm-dev libxkbcommon-dev libdisplay-info-dev libglib2.0-dev
 ```
 
 For Mesa-based graphics, the runtime packages are usually `libegl1` and
@@ -63,7 +64,7 @@ For Mesa-based graphics, the runtime packages are usually `libegl1` and
 ```sh
 sudo dnf install gcc make pkgconf-pkg-config \
     wayland-devel libinput-devel systemd-devel libseat-devel \
-    mesa-libgbm-devel libdrm-devel libxkbcommon-devel libdisplay-info-devel
+    mesa-libgbm-devel libdrm-devel libxkbcommon-devel libdisplay-info-devel glib2-devel
 ```
 
 The Mesa runtime packages are usually `mesa-libEGL` and `mesa-libGLES`.
@@ -72,7 +73,7 @@ The Mesa runtime packages are usually `mesa-libEGL` and `mesa-libGLES`.
 
 ```sh
 sudo pacman -S --needed base-devel rustup pkgconf \
-    wayland libinput systemd-libs seatd mesa libdrm libxkbcommon libdisplay-info
+    wayland libinput systemd-libs seatd mesa libdrm libxkbcommon libdisplay-info glib2
 rustup default stable
 ```
 
@@ -87,7 +88,7 @@ can check a module with:
 
 ```sh
 for module in wayland-client wayland-server wayland-egl wayland-cursor \
-    libinput libudev libseat gbm libdrm xkbcommon libdisplay-info; do
+    libinput libudev libseat gbm libdrm xkbcommon libdisplay-info gio-2.0; do
     pkg-config --exists "$module" || echo "missing: $module"
 done
 ```
@@ -136,6 +137,23 @@ network access; later builds use Cargo's cache.
 
 All three backends are compiled by default. There are no backend feature flags;
 choose a backend at runtime with `--backend`.
+
+### Desktop icon-theme settings
+
+The default `desktop-settings` feature reads the Settings portal and GSettings
+for native title bar icons. It requires GLib/GIO development files, but no GTK
+widget library. SVG/PNG decoding and title text rendering use `resvg` and system
+fonts. Install the desired icon theme and fonts at runtime.
+
+To build without portal/GSettings integration or the GLib dependency:
+
+```sh
+cargo build --release --locked --no-default-features
+```
+
+Title bars still work in that build and read GTK `settings.ini`, icon-theme
+directories and built-in fallbacks. `desktop-settings` does not enable desktop
+error notifications; the separate `dbus` feature controls those.
 
 ### Optional D-Bus support
 

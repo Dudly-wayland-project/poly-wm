@@ -97,6 +97,9 @@ pub fn do_action(state: &mut State, action: Action, button: Option<u32>) {
         Action::ToggleWindowedFullscreen => {
             crate::core::layout::LayoutManager::toggle_windowed_fullscreen(state);
         }
+        Action::ToggleMaximized { id } => {
+            crate::core::layout::LayoutManager::toggle_maximized(state, id)
+        }
         Action::SetLayout { name } => {
             crate::core::layout::LayoutManager::set_layout(state, &name);
         }
@@ -155,11 +158,8 @@ pub fn do_ipc_action(state: &mut State, action: Action) {
 fn ipc_drag_target(state: &mut State) -> Option<Window> {
     let pointer = state.core.seat.get_pointer()?;
     let location = pointer.current_location();
-    let under = state
-        .core
-        .space
-        .element_under(location)
-        .map(|(window, _)| return window.clone());
+    let under =
+        crate::core::titlebar::input::window_at(&state.core, location).map(|hit| return hit.window);
     match under {
         Some(window) => return Some(window),
         None => return focused_window(state),
@@ -187,22 +187,31 @@ fn close_window(state: &mut State) {
     toplevel.send_close();
 }
 
+/// Ask the window captured by a title bar press to close, regardless of focus.
+pub(crate) fn close_window_id(state: &mut State, id: u64) -> bool {
+    let Some(managed) = state.core.layout.by_id(id) else {
+        return false;
+    };
+    let Some(toplevel) = managed.window.toplevel() else {
+        return false;
+    };
+    toplevel.send_close();
+    return true;
+}
+
 /// `move-window`: drag the window under the pointer around.
 ///
 /// `window` overrides the window under the pointer; IPC requests use it because
 /// the pointer may be somewhere else entirely.
-fn start_move(state: &mut State, button: u32, target: Option<Window>) {
+pub(crate) fn start_move(state: &mut State, button: u32, target: Option<Window>) {
     let Some(pointer) = state.core.seat.get_pointer() else {
         return;
     };
     let location = pointer.current_location();
     let window = match target {
         Some(window) => Some(window),
-        None => state
-            .core
-            .space
-            .element_under(location)
-            .map(|(window, _)| return window.clone()),
+        None => crate::core::titlebar::input::window_at(&state.core, location)
+            .map(|hit| return hit.window),
     };
     let Some(window) = window else {
         return;
@@ -250,11 +259,8 @@ fn start_resize(state: &mut State, button: u32, target: Option<Window>) {
     let location = pointer.current_location();
     let window = match target {
         Some(window) => Some(window),
-        None => state
-            .core
-            .space
-            .element_under(location)
-            .map(|(window, _)| return window.clone()),
+        None => crate::core::titlebar::input::window_at(&state.core, location)
+            .map(|hit| return hit.window),
     };
     let Some(window) = window else {
         return;

@@ -90,6 +90,7 @@ impl XdgDecorationHandler for State {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(mode);
         });
+        refresh_decoration(self, toplevel.wl_surface());
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: Mode) {
@@ -104,6 +105,8 @@ impl XdgDecorationHandler for State {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(mode);
         });
+
+        refresh_decoration(self, toplevel.wl_surface());
 
         // The protocol requires a configure in response; the initial one may
         // still be pending, in which case it will carry the mode.
@@ -127,6 +130,7 @@ impl XdgDecorationHandler for State {
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(mode);
         });
+        refresh_decoration(self, toplevel.wl_surface());
         if toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
         }
@@ -145,14 +149,30 @@ fn toplevel_no_csd(state: &State, toplevel: &ToplevelSurface) -> bool {
         .no_csd;
 }
 
+fn refresh_decoration(state: &mut State, root: &WlSurface) {
+    if let Some(window) = window_for_root(state, root) {
+        crate::core::layout::LayoutManager::refresh_window_visuals(state, &window);
+    }
+}
+
 impl KdeDecorationHandler for State {
     fn kde_decoration_state(&self) -> &KdeDecorationState {
         return &self.core.kde_decoration_state;
     }
 
+    fn new_decoration(
+        &mut self,
+        surface: &WlSurface,
+        _decoration: &smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration,
+    ) {
+        // The global advertises server-side as its default before any request.
+        crate::core::titlebar::set_kde_preference(surface, Some(true));
+        refresh_decoration(self, surface);
+    }
+
     fn request_mode(
         &mut self,
-        _surface: &WlSurface,
+        surface: &WlSurface,
         decoration: &smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration,
         mode: WEnum<
             smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode,
@@ -161,8 +181,27 @@ impl KdeDecorationHandler for State {
         // Echo the requested mode back (the default behavior): the client
         // decides whether to draw decorations itself.
         if let WEnum::Value(mode) = mode {
+            use smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::Mode;
+            crate::core::titlebar::set_kde_preference(
+                surface,
+                match mode {
+                    Mode::Server => Some(true),
+                    Mode::Client => Some(false),
+                    _ => None,
+                },
+            );
             decoration.mode(mode);
+            refresh_decoration(self, surface);
         }
+    }
+
+    fn release(
+        &mut self,
+        _decoration: &smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration::OrgKdeKwinServerDecoration,
+        surface: &WlSurface,
+    ) {
+        crate::core::titlebar::set_kde_preference(surface, None);
+        refresh_decoration(self, surface);
     }
 }
 

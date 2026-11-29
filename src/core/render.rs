@@ -136,6 +136,7 @@ where
     core.decorations.begin_frame(shader_epoch);
     let alive = core.layout.window_ids();
     core.decorations.prune(&alive);
+    core.titlebars.prune(&alive);
 
     let mut elements: Vec<OutputElements<R>> = Vec::new();
 
@@ -261,7 +262,7 @@ where
             // A reordering tiled window follows the pointer and belongs on top
             // of the regular tiled stack, like a floating window.
             _ if entry.reordering => dragging.push(entry),
-            _ if managed.is_tiled() => tiled.push(entry),
+            _ if managed.is_tiled() && !managed.maximized => tiled.push(entry),
             _ => floating.push(entry),
         }
     }
@@ -826,6 +827,13 @@ fn push_window<R>(
     let geometry = managed.window.geometry();
     // Output-local logical rectangle of the drawn window.
     let local_rect = Rectangle::new(managed.rect.loc - output_geometry.loc, managed.rect.size);
+    let title_height = if managed.fullscreen.is_some() {
+        0
+    } else {
+        crate::core::titlebar::height(&managed.window, &managed.visuals)
+    };
+    let drawn_height = (f64::from(title_height) * managed.scale).round() as i32;
+    let content_rect = crate::core::titlebar::content_rect(local_rect, drawn_height);
     // Output-local card of this window's workspace. Windows and their shadows
     // are clipped to it: a floating window may stick out of the workspace and
     // would otherwise paint over the gap or the neighbouring card.
@@ -833,8 +841,8 @@ fn push_window<R>(
     let card_bounds = card_clip(local_rect, card_rect);
 
     // Animation rescale factors (1, 1) when nothing is animating.
-    let sx = managed.rect.size.w as f64 / f64::from(geometry.size.w.max(1));
-    let sy = managed.rect.size.h as f64 / f64::from(geometry.size.h.max(1));
+    let sx = content_rect.size.w as f64 / f64::from(geometry.size.w.max(1));
+    let sy = content_rect.size.h as f64 / f64::from(geometry.size.h.max(1));
     let rescale = Scale::from((sx, sy));
 
     // Output-local logical location of the window's surface tree. The surface
@@ -846,10 +854,7 @@ fn push_window<R>(
         .to_f64()
         .upscale(rescale)
         .to_physical_precise_round(scale);
-    let location = (managed.rect.loc - output_geometry.loc)
-        .to_f64()
-        .to_physical_precise_round(scale)
-        - offset;
+    let location = content_rect.loc.to_f64().to_physical_precise_round(scale) - offset;
 
     // The opening animation scales radius, border width and shadow with the
     // window but keeps the blur, so a blurred window does not pop when the
@@ -877,7 +882,7 @@ fn push_window<R>(
         client_blur_region(
             core.config.general.blur.accept_client_regions,
             &managed.root,
-            local_rect,
+            content_rect,
             geometry,
             rescale,
         )
@@ -968,6 +973,69 @@ fn push_window<R>(
                 Kind::Unspecified,
             );
             elements.extend(rendered.into_iter().map(OutputElements::Surface));
+        }
+    }
+
+    if title_height > 0 {
+        let state = core.layout.by_window(&managed.window);
+        let raster_width = (f64::from(local_rect.size.w) / managed.scale.max(0.01))
+            .round()
+            .max(1.0) as i32;
+        let key = crate::core::titlebar::raster::Key {
+            width: raster_width,
+            height: title_height,
+            scale: scale.ceil().clamp(1.0, 4.0) as i32,
+            title: crate::core::handlers::misc::window_title_and_app_id(&managed.window)
+                .title
+                .unwrap_or_default()
+                .chars()
+                .take(512)
+                .collect(),
+            style: managed.visuals.title_bar.clone(),
+            focused,
+            maximized: state.is_some_and(|window| return window.maximized),
+            can_maximize: state.is_some_and(|window| return window.can_maximize()),
+            hover: core
+                .titlebars
+                .hover
+                .filter(|(id, _)| return *id == managed.id)
+                .map(|(_, button)| return button),
+            pressed: core
+                .titlebars
+                .press
+                .filter(|(id, _)| return *id == managed.id)
+                .map(|(_, button)| return button),
+            radii: [
+                managed.visuals.radius.top_left,
+                managed.visuals.radius.top_right,
+            ]
+            .map(|radius| return (radius * 100.0) as i32),
+        };
+        if let Some(raster) = core.titlebars.buffer(managed.id, key) {
+            let element = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                local_rect.loc.to_f64().to_physical(scale),
+                &raster.buffer,
+                Some(managed.alpha),
+                Some(Rectangle::from_size(raster.size.to_f64())),
+                Some((local_rect.size.w, drawn_height.max(1)).into()),
+                Kind::Unspecified,
+            );
+            match element {
+                Ok(element) => {
+                    if let Some(element) = CropRenderElement::from_element(
+                        element,
+                        scale,
+                        card_rect.to_f64().to_physical_precise_round(scale),
+                    ) {
+                        elements.push(OutputElements::TitleBar(element));
+                    }
+                }
+                Err(err) => core.decorations.warn_once(
+                    managed.id,
+                    &format!("cannot import title bar pixels: {err:?}"),
+                ),
+            }
         }
     }
 
