@@ -254,6 +254,8 @@ Layout rectangles include the title bar. Client configure sizes and window
 size rules describe the content area; Poly adds or subtracts the frame height
 at the boundary. Turning the bar on or changing its height preserves floating
 content sizes. Borders, shadows and window opacity apply to the whole frame.
+Client input and popup placement use the content geometry, including any
+offsets for client-drawn header bars or shadows.
 
 ### Scan-out
 

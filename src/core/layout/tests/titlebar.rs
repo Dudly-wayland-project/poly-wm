@@ -1,11 +1,19 @@
 //! Native frame geometry and maximize transitions against real xdg surfaces.
 
+use std::io::Write;
+
 use poly_config::{TitleBarMode, WindowRule};
+use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::input::pointer::MotionEvent;
 use smithay::backend::input::InputTime;
+use smithay::reexports::wayland_server::Display;
+use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 use smithay::utils::SERIAL_COUNTER;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+use smithay::wayland::compositor::{BufferAssignment, RectangleKind, RegionAttributes, SurfaceAttributes};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferUserData;
+use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::*;
 use crate::core::test_support::{headless, mapped_window, unmapped_window};
@@ -44,6 +52,294 @@ fn move_pointer(state: &mut State, location: Point<f64, Logical>) {
         },
     );
     input::motion(state);
+}
+
+fn pixel_buffer(display: &Display<State>, surface: &WlSurface) -> WlBuffer {
+    return surface
+        .client()
+        .unwrap()
+        .create_resource::<WlBuffer, _, State>(
+            &display.handle(),
+            1,
+            SinglePixelBufferUserData {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: u32::MAX,
+            },
+        )
+        .unwrap();
+}
+
+fn surface_contents(
+    display: &Display<State>,
+    surface: &WlSurface,
+    size: Size<i32, Logical>,
+    geometry: Rectangle<i32, Logical>,
+) {
+    let buffer = pixel_buffer(display, surface);
+    with_states(surface, |states| {
+        let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+        let current = attributes.current();
+        current.buffer = Some(BufferAssignment::NewBuffer(buffer));
+        current.input_region = Some(RegionAttributes {
+            rects: vec![(RectangleKind::Add, geometry)],
+        });
+        states
+            .cached_state
+            .get::<ViewportCachedState>()
+            .current()
+            .dst = Some(size);
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry = Some(geometry);
+    });
+    on_commit_buffer_handler::<State>(surface);
+}
+
+#[test]
+fn inset_client_geometry_keeps_input_aligned_with_and_without_a_native_bar() {
+    for (mode, decoration) in [
+        (TitleBarMode::Forced, None),
+        (TitleBarMode::On, None),
+        (TitleBarMode::Negotiated, None),
+        (TitleBarMode::Negotiated, Some(Mode::ServerSide)),
+        (TitleBarMode::Off, None),
+    ] {
+        let (_event_loop, mut display, mut state) = headless();
+        state.core.config.window_rules.push(WindowRule {
+            float: Some(true),
+            ..Default::default()
+        });
+        enable(&mut state, mode);
+        let (_peer, window) = unmapped_window(&mut display, &mut state);
+        if let Some(mode) = decoration {
+            XdgDecorationHandler::request_mode(
+                &mut state,
+                window.toplevel().unwrap().clone(),
+                mode,
+            );
+        }
+        let root = window.toplevel().unwrap().wl_surface().clone();
+        // Firefox reports these shadow insets with its client-drawn header bar.
+        let geometry = area(24, 21, 400, 300);
+        surface_contents(&display, &root, (432, 348).into(), geometry);
+        window.on_commit();
+        assert_eq!(window.geometry(), geometry);
+        let id = LayoutManager::map_window(&mut state, &window, &root);
+        let height = state.core.layout.windows[&id].title_bar_height();
+        LayoutManager::move_floating(&mut state, &window, area(100, 120, 400, 300 + height));
+        settle(&mut state);
+        let origin = state.core.space.element_location(&window).unwrap();
+        assert_eq!(origin, (100, 120 + height).into());
+        // Clients can change their shadow insets after decoration negotiation.
+        for geometry in [geometry, area(0, 0, 400, 300), area(20, 40, 400, 300)] {
+            surface_contents(&display, &root, (432, 348).into(), geometry);
+            window.on_commit();
+            assert_eq!(window.geometry(), geometry);
+            let surface_origin = (origin - geometry.loc).to_f64();
+            for point in [(8.5, 8.5), (391.5, 8.5), (8.5, 291.5), (391.5, 291.5)] {
+                let point = Point::from(point);
+                let location = origin.to_f64() + point;
+                let (surface, actual_origin) = state.core.surface_under(location).unwrap();
+                assert_eq!(surface, root);
+                assert_eq!(actual_origin, surface_origin);
+                assert_eq!(location - actual_origin, geometry.loc.to_f64() + point);
+            }
+            if height > 0 {
+                let location = Point::from((180.0, 134.0));
+                assert!(
+                    matches!(input::window_at(&state.core, location).unwrap().target,
+                    Target::Frame { id: hit, .. } if hit == id)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inset_client_subsurfaces_keep_their_own_input_origin() {
+    use smithay::reexports::wayland_server::protocol::{
+        wl_compositor::WlCompositor, wl_subcompositor::WlSubcompositor,
+    };
+    use smithay::wayland::GlobalData;
+    use smithay::wayland::compositor::SubsurfaceCachedState;
+
+    let (_event_loop, mut display, mut state) = headless();
+    state.core.config.window_rules.push(WindowRule {
+        float: Some(true),
+        ..Default::default()
+    });
+    enable(&mut state, TitleBarMode::Forced);
+    let (mut peer, window) = unmapped_window(&mut display, &mut state);
+    let root = window.toplevel().unwrap().wl_surface().clone();
+    surface_contents(&display, &root, (432, 348).into(), area(12, 24, 400, 300));
+    let client = root.client().unwrap();
+    let handle = display.handle();
+    let compositor = client
+        .create_resource::<WlCompositor, _, State>(&handle, 4, GlobalData)
+        .unwrap();
+    let subcompositor = client
+        .create_resource::<WlSubcompositor, _, State>(&handle, 1, GlobalData)
+        .unwrap();
+    let words = [
+        compositor.id().protocol_id(),
+        12 << 16,
+        5, // create_surface
+        subcompositor.id().protocol_id(),
+        (20 << 16) | 1,
+        6,
+        5,
+        2, // get_subsurface
+    ];
+    peer.write_all(
+        &words
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    display.dispatch_clients(&mut state).unwrap();
+    let child = client
+        .object_from_protocol_id::<WlSurface>(&handle, 5)
+        .unwrap();
+    with_states(&child, |states| {
+        states
+            .cached_state
+            .get::<SubsurfaceCachedState>()
+            .current()
+            .location = (70, 40).into();
+    });
+    surface_contents(&display, &child, (100, 80).into(), area(0, 0, 100, 80));
+    on_commit_buffer_handler::<State>(&root);
+    window.on_commit();
+    LayoutManager::map_window(&mut state, &window, &root);
+    LayoutManager::move_floating(&mut state, &window, area(100, 120, 400, 328));
+    settle(&mut state);
+    let location = Point::from((166.5, 172.5));
+    let (surface, origin) = state.core.surface_under(location).unwrap();
+    assert_eq!(surface, child);
+    assert_eq!(origin, (158.0, 164.0).into());
+    assert_eq!(location - origin, (8.5, 8.5).into());
+}
+
+#[test]
+fn inset_popup_coordinates_and_frame_overlap_keep_the_popup_input_origin() {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
+    use smithay::reexports::wayland_server::protocol::wl_compositor::WlCompositor;
+    use smithay::wayland::GlobalData;
+    use smithay::wayland::shell::xdg::XdgWmBaseUserData;
+
+    let (_event_loop, mut display, mut state) = headless();
+    state.core.config.window_rules.push(WindowRule {
+        float: Some(true),
+        ..Default::default()
+    });
+    enable(&mut state, TitleBarMode::Forced);
+    let (mut peer, window) = unmapped_window(&mut display, &mut state);
+    let root = window.toplevel().unwrap().wl_surface().clone();
+    surface_contents(&display, &root, (432, 348).into(), area(12, 24, 400, 300));
+    window.on_commit();
+    LayoutManager::map_window(&mut state, &window, &root);
+    LayoutManager::move_floating(&mut state, &window, area(100, 120, 400, 328));
+    settle(&mut state);
+    let client = root.client().unwrap();
+    let handle = display.handle();
+    let compositor = client
+        .create_resource::<WlCompositor, _, State>(&handle, 4, GlobalData)
+        .unwrap();
+    let shell = client
+        .create_resource::<XdgWmBase, _, State>(&handle, 1, XdgWmBaseUserData::default())
+        .unwrap();
+    // Reuse the parent's xdg_surface (3); create a popup with client ids 5..8.
+    let words = [
+        compositor.id().protocol_id(),
+        12 << 16,
+        5, // create_surface
+        shell.id().protocol_id(),
+        (12 << 16) | 1,
+        6, // create_positioner
+        6,
+        (16 << 16) | 1,
+        160,
+        80, // set_size
+        6,
+        (24 << 16) | 2,
+        70,
+        40,
+        1,
+        1, // set_anchor_rect
+        shell.id().protocol_id(),
+        (16 << 16) | 2,
+        7,
+        5, // get_xdg_surface
+        7,
+        (20 << 16) | 2,
+        8,
+        3,
+        6, // get_popup
+    ];
+    peer.write_all(
+        &words
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    display.dispatch_clients(&mut state).unwrap();
+    let popup = state
+        .core
+        .xdg_shell_state
+        .popup_surfaces()
+        .last()
+        .unwrap()
+        .clone();
+    popup.with_pending_state(|pending| pending.geometry = area(70, -20, 160, 80));
+    let serial = popup.send_configure().unwrap();
+    let buffer = pixel_buffer(&display, popup.wl_surface());
+    // A buffer commit is required for the acked popup position to take effect.
+    let words = [
+        7,
+        (12 << 16) | 4,
+        u32::from(serial), // ack_configure
+        5,
+        (20 << 16) | 1,
+        buffer.id().protocol_id(),
+        0,
+        0, // attach
+        5,
+        (8 << 16) | 6, // commit
+    ];
+    peer.write_all(
+        &words
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    display.dispatch_clients(&mut state).unwrap();
+    popup.with_committed_state(|current| {
+        assert_eq!(current.unwrap().geometry, area(70, -20, 160, 80));
+    });
+    surface_contents(
+        &display,
+        popup.wl_surface(),
+        (170, 94).into(),
+        area(5, 7, 160, 80),
+    );
+    // The popup content starts at (170, 128), inside the native bar vertically.
+    for (location, point) in [
+        ((180.5, 134.5), (15.5, 13.5)),
+        ((320.5, 200.5), (155.5, 79.5)),
+    ] {
+        let location = Point::from(location);
+        let (surface, origin) = state.core.surface_under(location).unwrap();
+        assert_eq!(&surface, popup.wl_surface());
+        assert_eq!(origin, (165.0, 121.0).into());
+        assert_eq!(location - origin, point.into());
+    }
 }
 
 #[test]

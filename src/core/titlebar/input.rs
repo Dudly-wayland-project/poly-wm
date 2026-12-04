@@ -35,15 +35,18 @@ pub enum Target {
 pub fn window_at(core: &Core, location: Point<f64, Logical>) -> Option<WindowHit> {
     let now = Instant::now();
     for window in core.space.elements().rev() {
-        let Some(origin) = core.space.element_location(window) else {
+        let Some(content_origin) = core.space.element_location(window) else {
             continue;
         };
-        let local = location - origin.to_f64();
+        // Space anchors the window geometry, but surface hit testing starts at
+        // the root surface origin, before any client-side shadow insets.
+        let surface_origin = content_origin - window.geometry().loc;
+        let local = location - surface_origin.to_f64();
         // Menus may overlap their own title bar and must retain precedence.
         if let Some((surface, offset)) = window.surface_under(local, WindowSurfaceType::POPUP) {
             return Some(WindowHit {
                 window: window.clone(),
-                target: Target::Surface(surface, (origin + offset).to_f64()),
+                target: Target::Surface(surface, (surface_origin + offset).to_f64()),
             });
         }
         if let Some(managed) = core.layout.by_window(window) {
@@ -66,8 +69,10 @@ pub fn window_at(core: &Core, location: Point<f64, Logical>) -> Option<WindowHit
             }
             let height = managed.title_bar_height();
             if height > 0 {
-                let outer =
-                    Rectangle::new(origin - Point::from((0, height)), managed.rect_at(now).size);
+                let outer = Rectangle::new(
+                    content_origin - Point::from((0, height)),
+                    managed.rect_at(now).size,
+                );
                 let frame_local = location - outer.loc.to_f64();
                 let bar = Rectangle::from_size((outer.size.w, height).into());
                 let edges = if !managed.is_tiled() && !managed.maximized {
@@ -105,7 +110,7 @@ pub fn window_at(core: &Core, location: Point<f64, Logical>) -> Option<WindowHit
         if let Some((surface, offset)) = window.surface_under(local, WindowSurfaceType::ALL) {
             return Some(WindowHit {
                 window: window.clone(),
-                target: Target::Surface(surface, (origin + offset).to_f64()),
+                target: Target::Surface(surface, (surface_origin + offset).to_f64()),
             });
         }
     }
