@@ -69,6 +69,7 @@ per output, and the native and nested backends additionally expose
 - **Capture:** `zwlr_screencopy_manager_v1`,
   `ext_image_copy_capture_manager_v1`,
   `ext_output_image_capture_source_manager_v1`
+- **Display control:** `zwlr_gamma_control_manager_v1` on DRM outputs
 
 ## Acknowledgements
 

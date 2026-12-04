@@ -326,6 +326,8 @@ pub struct Core {
     /// Same ownership rule as the sessions above: dropping the value stops the
     /// session, so it lives here until the client destroys the object.
     pub cursor_sessions: Vec<CursorSession>,
+    /// Active per-output `wlr-gamma-control` objects.
+    pub gamma_controls: HashMap<Output, crate::core::handlers::gamma_control::GammaControlState>,
 
     /// Surfaces holding a keyboard-shortcuts inhibitor: while one of them has
     /// focus, bindings are not dispatched (`zwp_keyboard_shortcuts_inhibit_v1`).
@@ -569,6 +571,7 @@ impl Core {
         // its global is created by hand; it shares the rendering path with the
         // `ext` pair above (`handlers/screencopy.rs`).
         crate::core::handlers::screencopy::create_global(&display_handle);
+        crate::core::handlers::gamma_control::create_global(&display_handle);
 
         let mut seat_state = SeatState::new();
         // `new_wl_seat` also announces the `wl_seat` global; `new_seat` would
@@ -704,6 +707,7 @@ impl Core {
             image_copy_capture_state,
             image_copy_sessions: Vec::new(),
             cursor_sessions: Vec::new(),
+            gamma_controls: HashMap::new(),
             keyboard_shortcuts_inhibitors: HashMap::new(),
             idle_inhibiting_surfaces: HashSet::new(),
             unmapped_layer_surfaces: HashSet::new(),

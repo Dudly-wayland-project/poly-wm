@@ -6,6 +6,7 @@
 pub(crate) mod background_effect;
 mod compositor;
 mod dmabuf;
+pub(crate) mod gamma_control;
 mod image_copy_capture;
 pub mod ime;
 pub mod layer_shell;

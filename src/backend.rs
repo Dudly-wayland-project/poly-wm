@@ -18,6 +18,29 @@ use crate::cli::BackendKind;
 use crate::core::Core;
 use crate::state::State;
 
+/// Bound per-channel LUT allocations from unusual or broken DRM drivers.
+pub(crate) const MAX_GAMMA_SIZE: usize = 1 << 20;
+
+/// One gamma ramp for each of the three color channels of a DRM CRTC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GammaLut {
+    /// Red channel entries.
+    pub(crate) red: Vec<u16>,
+    /// Green channel entries.
+    pub(crate) green: Vec<u16>,
+    /// Blue channel entries.
+    pub(crate) blue: Vec<u16>,
+}
+
+impl GammaLut {
+    /// Number of entries in each channel.
+    pub(crate) fn len(&self) -> usize {
+        debug_assert_eq!(self.red.len(), self.green.len());
+        debug_assert_eq!(self.red.len(), self.blue.len());
+        return self.red.len();
+    }
+}
+
 /// Outcome of rendering one output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderResult {
@@ -170,6 +193,47 @@ impl Backend {
         return match self {
             Backend::Udev(backend) => backend.dmabuf_capture_formats(output),
             Backend::Winit(_) | Backend::Headless(_) => None,
+        };
+    }
+
+    /// Read the current hardware gamma table for `output`.
+    pub fn acquire_output_gamma(&mut self, output: &Output) -> Result<usize, String> {
+        return match self {
+            Backend::Udev(backend) => backend.acquire_output_gamma(output),
+            Backend::Winit(_) => Err(format!(
+                "output {} is a nested window without a DRM gamma table",
+                output.name()
+            )),
+            Backend::Headless(_) => Err(format!(
+                "output {} has no hardware gamma table",
+                output.name()
+            )),
+        };
+    }
+
+    /// Apply a gamma table to the hardware backing `output`.
+    pub fn set_output_gamma(&mut self, output: &Output, lut: &GammaLut) -> Result<(), String> {
+        return match self {
+            Backend::Udev(backend) => backend.set_output_gamma(output, lut),
+            Backend::Winit(_) => Err(format!(
+                "output {} is a nested window without a DRM gamma table",
+                output.name()
+            )),
+            Backend::Headless(_) => Err(format!(
+                "output {} has no hardware gamma table",
+                output.name()
+            )),
+        };
+    }
+
+    /// Release gamma control and restore the table that was present at acquisition.
+    pub fn release_output_gamma(&mut self, output: &Output) -> Result<(), String> {
+        return match self {
+            Backend::Udev(backend) => backend.release_output_gamma(output),
+            Backend::Winit(_) | Backend::Headless(_) => Err(format!(
+                "output {} has no hardware gamma table",
+                output.name()
+            )),
         };
     }
 }

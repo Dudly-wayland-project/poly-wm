@@ -39,7 +39,7 @@ use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::{Mode as WlMode, Output, PhysicalProperties};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
-use smithay::reexports::drm::control::{ModeTypeFlags, connector, crtc};
+use smithay::reexports::drm::control::{Device as _, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
@@ -119,7 +119,7 @@ type UdevOutputManager = DrmOutputManager<
 >;
 
 /// Identifies the CRTC an output belongs to, for the DRM callbacks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct UdevOutputId {
     node: DrmNode,
     crtc: crtc::Handle,
@@ -137,12 +137,22 @@ pub struct Udev {
     gpus: GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
     /// DRM devices we manage, keyed by their device node.
     devices: HashMap<DrmNode, DeviceState>,
+    /// Gamma ownership and pending restore tables, keyed by DRM CRTC.
+    gamma_controls: HashMap<UdevOutputId, GammaState>,
     /// The dmabuf global; needs the primary render node's formats.
     _dmabuf_global: Option<DmabufGlobal>,
     /// The libinput handle, for suspending/resuming with the session.
     libinput: Libinput,
     /// Event loop handle, for timers.
     handle: LoopHandle<'static, State>,
+}
+
+/// The original table, client's last table, and any deferred restore state.
+struct GammaState {
+    original: crate::backend::GammaLut,
+    current: Option<crate::backend::GammaLut>,
+    has_owner: bool,
+    needs_restore: bool,
 }
 
 /// One open DRM device.
@@ -178,6 +188,12 @@ struct OutputDevice {
 impl Drop for OutputDevice {
     fn drop(&mut self) {
         self.output.leave_all();
+    }
+}
+
+impl Drop for Udev {
+    fn drop(&mut self) {
+        self.restore_all_gamma();
     }
 }
 
@@ -233,6 +249,7 @@ impl Udev {
             primary_render_node: None,
             gpus,
             devices: HashMap::new(),
+            gamma_controls: HashMap::new(),
             _dmabuf_global: None,
             libinput,
             handle: handle.clone(),
@@ -421,6 +438,8 @@ impl Udev {
 
     /// Drop a device that went away.
     fn device_removed(&mut self, core: &mut Core, node: DrmNode) {
+        self.restore_device_gamma(node);
+        self.gamma_controls.retain(|id, _| return id.node != node);
         let Some(device) = self.devices.remove(&node) else {
             return;
         };
@@ -429,6 +448,7 @@ impl Udev {
         self.handle.remove(device.notifier_token);
         for (_, output_device) in device.outputs {
             let output = output_device.output.clone();
+            crate::core::handlers::gamma_control::output_removed(core, &output);
             core.space.unmap_output(&output);
             core.ipc.invalidation.outputs();
             if let Some(state) = core.output_state.remove(&output) {
@@ -741,7 +761,15 @@ impl Udev {
             connector.interface_id()
         );
         let output = output_device.output.clone();
+        if let Err(err) = self.release_output_gamma(&output) {
+            debug!(
+                output = output.name(),
+                "could not restore gamma on disconnect: {err}"
+            );
+        }
+        self.forget_output_gamma(&output);
         drop(output_device);
+        crate::core::handlers::gamma_control::output_removed(core, &output);
         core.space.unmap_output(&output);
         core.ipc.invalidation.outputs();
         if let Some(state) = core.output_state.remove(&output) {
@@ -1207,6 +1235,10 @@ impl Udev {
             SessionEvent::PauseSession => {
                 debug!("session paused");
                 self.libinput.suspend();
+                let nodes = self.devices.keys().copied().collect::<Vec<_>>();
+                for node in nodes {
+                    self.restore_device_gamma(node);
+                }
                 for device in self.devices.values_mut() {
                     for output in device.outputs.values() {
                         core.metrics.output(&output.output).presentation.reset();
@@ -1223,6 +1255,11 @@ impl Udev {
                     if let Err(err) = device.manager.lock().activate(false) {
                         warn!("error activating DRM device {node:?}: {err:?}");
                     }
+                }
+
+                let nodes = self.devices.keys().copied().collect::<Vec<_>>();
+                for node in nodes {
+                    self.reapply_device_gamma(node);
                 }
 
                 // Connectors may have changed while we were away.
@@ -1325,6 +1362,270 @@ impl Udev {
             )),
         };
     }
+
+    /// Acquire exclusive gamma ownership and save the table to restore later.
+    pub fn acquire_output_gamma(&mut self, output: &Output) -> Result<usize, String> {
+        let Some(id) = output.user_data().get::<UdevOutputId>().copied() else {
+            return Err(format!("output {} is not a DRM output", output.name()));
+        };
+        if self.gamma_controls.contains_key(&id) {
+            return Err(format!(
+                "output {} already has gamma control",
+                output.name()
+            ));
+        }
+        let Some(device) = self.devices.get_mut(&id.node) else {
+            return Err(format!("the device of {} is gone", output.name()));
+        };
+        if !device.manager.device().is_active() {
+            return Err("the session is paused".to_owned());
+        }
+        let info = device
+            .manager
+            .device()
+            .get_crtc(id.crtc)
+            .map_err(|err| return format!("error reading gamma size: {err}"))?;
+        let size = usize::try_from(info.gamma_length())
+            .map_err(|err| return format!("invalid gamma size: {err}"))?;
+        if size == 0 || size > crate::backend::MAX_GAMMA_SIZE {
+            return Err(format!("{} has no gamma table", output.name()));
+        }
+        let mut lut = crate::backend::GammaLut {
+            red: zeroed_gamma_channel(size)?,
+            green: zeroed_gamma_channel(size)?,
+            blue: zeroed_gamma_channel(size)?,
+        };
+        device
+            .manager
+            .device()
+            .get_gamma(id.crtc, &mut lut.red, &mut lut.green, &mut lut.blue)
+            .map_err(|err| return format!("error reading gamma table: {err}"))?;
+        self.gamma_controls.insert(
+            id,
+            GammaState {
+                original: lut,
+                current: None,
+                has_owner: true,
+                needs_restore: false,
+            },
+        );
+        return Ok(size);
+    }
+
+    /// Set the gamma table of the CRTC driving `output`.
+    pub fn set_output_gamma(
+        &mut self,
+        output: &Output,
+        lut: &crate::backend::GammaLut,
+    ) -> Result<(), String> {
+        let Some(id) = output.user_data().get::<UdevOutputId>().copied() else {
+            return Err(format!("output {} is not a DRM output", output.name()));
+        };
+        let Some(gamma) = self.gamma_controls.get(&id) else {
+            return Err(format!("output {} has no gamma owner", output.name()));
+        };
+        if lut.red.len() != gamma.original.len()
+            || lut.green.len() != gamma.original.len()
+            || lut.blue.len() != gamma.original.len()
+        {
+            return Err(format!("{} gamma table has an invalid size", output.name()));
+        }
+        let Some(device) = self.devices.get_mut(&id.node) else {
+            return Err(format!("the device of {} is gone", output.name()));
+        };
+        if !device.manager.device().is_active() {
+            return Err("the session is paused".to_owned());
+        }
+        let info = device
+            .manager
+            .device()
+            .get_crtc(id.crtc)
+            .map_err(|err| return format!("error reading gamma size: {err}"))?;
+        if usize::try_from(info.gamma_length()).ok() != Some(lut.len()) {
+            return Err(format!(
+                "{} gamma table has {} entries, got {}",
+                output.name(),
+                info.gamma_length(),
+                lut.len()
+            ));
+        }
+        device
+            .manager
+            .device()
+            .set_gamma(id.crtc, &lut.red, &lut.green, &lut.blue)
+            .map_err(|err| return format!("error setting gamma table: {err}"))?;
+        if let Some(gamma) = self.gamma_controls.get_mut(&id) {
+            gamma.current = Some(lut.clone());
+            gamma.needs_restore = true;
+        }
+        return Ok(());
+    }
+
+    /// Release gamma ownership and restore the table saved by acquisition.
+    pub fn release_output_gamma(&mut self, output: &Output) -> Result<(), String> {
+        let Some(id) = output.user_data().get::<UdevOutputId>().copied() else {
+            return Err(format!("output {} is not a DRM output", output.name()));
+        };
+        let Some(gamma) = self.gamma_controls.get(&id) else {
+            return Ok(());
+        };
+        let is_active = self
+            .devices
+            .get(&id.node)
+            .is_some_and(|device| return device.manager.device().is_active());
+        if !is_active {
+            // A successful pause already restored the original. If it did not,
+            // retain a retry-only entry until DRM access is available again.
+            if let Some(gamma) = self.gamma_controls.get_mut(&id) {
+                gamma.has_owner = false;
+                gamma.current = None;
+                if !gamma.needs_restore {
+                    self.gamma_controls.remove(&id);
+                }
+            }
+            return Ok(());
+        }
+        let result = {
+            let Some(device) = self.devices.get(&id.node) else {
+                return Err(format!("the device of {} is gone", output.name()));
+            };
+            device.manager.device().set_gamma(
+                id.crtc,
+                &gamma.original.red,
+                &gamma.original.green,
+                &gamma.original.blue,
+            )
+        };
+        return match result {
+            Ok(()) => {
+                self.gamma_controls.remove(&id);
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(gamma) = self.gamma_controls.get_mut(&id) {
+                    gamma.has_owner = false;
+                    gamma.current = None;
+                    gamma.needs_restore = true;
+                }
+                Err(format!("error restoring gamma table: {err}"))
+            }
+        };
+    }
+
+    /// Forget gamma state after the CRTC itself has gone away.
+    fn forget_output_gamma(&mut self, output: &Output) {
+        if let Some(id) = output.user_data().get::<UdevOutputId>().copied() {
+            self.gamma_controls.remove(&id);
+        }
+    }
+
+    /// Restore every table on a device before it is paused or removed.
+    fn restore_device_gamma(&mut self, node: DrmNode) {
+        let Some(device) = self.devices.get(&node) else {
+            return;
+        };
+        if !device.manager.device().is_active() {
+            return;
+        }
+        let restores = self
+            .gamma_controls
+            .iter()
+            .filter(|(id, _)| return id.node == node)
+            .map(|(id, gamma)| return (*id, gamma.original.clone()))
+            .collect::<Vec<_>>();
+        let results = restores
+            .into_iter()
+            .map(|(id, lut)| {
+                let result = device
+                    .manager
+                    .device()
+                    .set_gamma(id.crtc, &lut.red, &lut.green, &lut.blue);
+                return (id, result);
+            })
+            .collect::<Vec<_>>();
+        for (id, result) in results {
+            match result {
+                Ok(()) => {
+                    if let Some(gamma) = self.gamma_controls.get_mut(&id) {
+                        gamma.needs_restore = false;
+                    }
+                }
+                Err(err) => {
+                    if let Some(gamma) = self.gamma_controls.get_mut(&id) {
+                        gamma.needs_restore = true;
+                    }
+                    warn!(
+                        "error restoring gamma on {node:?} CRTC {:?}: {err}",
+                        id.crtc
+                    );
+                }
+            }
+        }
+    }
+
+    /// Restore gamma tables on every still-active device during shutdown.
+    fn restore_all_gamma(&mut self) {
+        let nodes = self.devices.keys().copied().collect::<Vec<_>>();
+        for node in nodes {
+            self.restore_device_gamma(node);
+        }
+    }
+
+    /// Reapply each live control's last table after restoring DRM access.
+    fn reapply_device_gamma(&mut self, node: DrmNode) {
+        let Some(device) = self.devices.get(&node) else {
+            return;
+        };
+        if !device.manager.device().is_active() {
+            return;
+        }
+        let reapply = self
+            .gamma_controls
+            .iter()
+            .filter(|(id, _)| return id.node == node)
+            .map(|(id, gamma)| {
+                let lut = if gamma.has_owner {
+                    gamma.current.as_ref().unwrap_or(&gamma.original)
+                } else {
+                    &gamma.original
+                };
+                return (*id, lut.clone(), gamma.has_owner);
+            })
+            .collect::<Vec<_>>();
+        let results = reapply
+            .into_iter()
+            .map(|(id, lut, has_owner)| {
+                let result = device
+                    .manager
+                    .device()
+                    .set_gamma(id.crtc, &lut.red, &lut.green, &lut.blue);
+                return (id, has_owner, result);
+            })
+            .collect::<Vec<_>>();
+        for (id, has_owner, result) in results {
+            match result {
+                Ok(()) if has_owner => {
+                    if let Some(gamma) = self.gamma_controls.get_mut(&id) {
+                        gamma.needs_restore = gamma.current.is_some();
+                    }
+                }
+                Ok(()) => {
+                    self.gamma_controls.remove(&id);
+                }
+                Err(err) => {
+                    if !has_owner {
+                        if let Some(gamma) = self.gamma_controls.get_mut(&id) {
+                            gamma.needs_restore = true;
+                        }
+                    }
+                    warn!(
+                        "error reapplying gamma on {node:?} CRTC {:?}: {err}",
+                        id.crtc
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Commit `mode` on the DRM output.
@@ -1338,6 +1639,16 @@ fn use_mode(
     return drm_output
         .use_mode(mode, renderer, &elements)
         .map_err(|err| return format!("error setting mode {mode:?}: {err:?}"));
+}
+
+/// Reserve a fallible zero-filled channel rather than aborting on a bad driver size.
+fn zeroed_gamma_channel(size: usize) -> Result<Vec<u16>, String> {
+    let mut channel = Vec::new();
+    channel
+        .try_reserve_exact(size)
+        .map_err(|err| return format!("could not allocate gamma channel: {err}"))?;
+    channel.resize(size, 0);
+    return Ok(channel);
 }
 
 /// Hook input, session and device hotplug into the event loop.
