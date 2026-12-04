@@ -53,7 +53,44 @@ pub struct Raster {
     key: Key,
     // Returned frame clones share the slot's resize plate. Only Cache mutates
     // it, before rendering starts, so RefCell borrows never span a callback.
-    resize_background: Rc<RefCell<Option<(Key, MemoryRenderBuffer, usize)>>>,
+    resize_background: Rc<RefCell<Option<ResizeBackground>>>,
+    bytes: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ResizeBackgroundKey {
+    height: i32,
+    scale: i32,
+    background: Color,
+    radii: [i32; 2],
+}
+
+impl ResizeBackgroundKey {
+    fn new(key: &Key) -> Self {
+        let background = if key.focused {
+            key.style.background
+        } else {
+            key.style.background_unfocused
+        };
+        let max_radius = key.height.min(key.width / 2).max(0).saturating_mul(100);
+        return Self {
+            height: key.height,
+            scale: key.scale,
+            background,
+            radii: key.radii.map(|radius| return radius.clamp(0, max_radius)),
+        };
+    }
+}
+
+/// A cached solid plate split into rounded caps and a one-pixel stretch strip.
+#[derive(Clone)]
+pub(super) struct ResizeBackground {
+    key: ResizeBackgroundKey,
+    pub left_width: i32,
+    pub right_width: i32,
+    pub left: Option<MemoryRenderBuffer>,
+    pub center: MemoryRenderBuffer,
+    pub right: Option<MemoryRenderBuffer>,
     bytes: usize,
 }
 
@@ -75,29 +112,31 @@ impl Raster {
         };
     }
 
-    fn background_for_resize(&self, key: &Key, budget: usize) -> Option<MemoryRenderBuffer> {
-        if let Some((cached, buffer, _)) = self.resize_background.borrow().as_ref() {
-            if cached == key {
-                return Some(buffer.clone());
+    fn background_for_resize(&self, key: &Key, budget: usize) -> bool {
+        let cache_key = ResizeBackgroundKey::new(key);
+        if let Some(cached) = self.resize_background.borrow().as_ref() {
+            if cached.key == cache_key && key.width > cached.left_width + cached.right_width {
+                return true;
             }
         }
         let _ = self.resize_background.borrow_mut().take();
-        if pixel_bytes(key) > budget {
-            return None;
-        }
-        let pixels = placeholder(key)?;
-        let buffer = Self::new(key, &pixels).buffer;
-        *self.resize_background.borrow_mut() = Some((key.clone(), buffer.clone(), pixels.len()));
-        return Some(buffer);
+        let Some(background) = resize_background(key, budget) else {
+            return false;
+        };
+        *self.resize_background.borrow_mut() = Some(background);
+        return true;
     }
 
-    fn cached_resize_background(&self, key: &Key) -> Option<MemoryRenderBuffer> {
+    fn cached_resize_background(&self, key: &Key) -> Option<ResizeBackground> {
         return self
             .resize_background
             .borrow()
             .as_ref()
-            .filter(|(cached, _, _)| return cached == key)
-            .map(|(_, buffer, _)| return buffer.clone());
+            .filter(|cached| {
+                return cached.key == ResizeBackgroundKey::new(key)
+                    && key.width > cached.left_width + cached.right_width;
+            })
+            .cloned();
     }
 
     fn allocated_bytes(&self) -> usize {
@@ -105,7 +144,7 @@ impl Raster {
             self.resize_background
                 .borrow()
                 .as_ref()
-                .map_or(0, |(_, _, bytes)| return *bytes),
+                .map_or(0, |background| return background.bytes),
         );
     }
 }
@@ -417,6 +456,140 @@ fn paint(color: Color) -> tiny_skia::Paint<'static> {
     let mut paint = tiny_skia::Paint::default();
     paint.set_color_rgba8(color.r, color.g, color.b, color.a);
     return paint;
+}
+
+fn resize_background(key: &Key, budget: usize) -> Option<ResizeBackground> {
+    if key.width <= 0 || key.height <= 0 || !(1..=4).contains(&key.scale) {
+        return None;
+    }
+    let background_key = ResizeBackgroundKey::new(key);
+    let [left_radius, right_radius] = background_key
+        .radii
+        .map(|radius| return radius as f32 / 100.0);
+    let left_width = left_radius.ceil() as i32;
+    let right_width = right_radius.ceil() as i32;
+    let template_width = left_width.checked_add(right_width)?.checked_add(1)?;
+    if key.width < template_width {
+        return None;
+    }
+    let template_bytes = (template_width as usize)
+        .saturating_mul(key.height as usize)
+        .saturating_mul(key.scale as usize)
+        .saturating_mul(key.scale as usize)
+        .saturating_mul(4);
+    if template_bytes > budget || template_bytes > MAX_RASTER_BYTES {
+        return None;
+    }
+
+    let physical_width = (template_width * key.scale) as u32;
+    let physical_height = (key.height * key.scale) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(physical_width, physical_height)?;
+    let mut path = tiny_skia::PathBuilder::new();
+    path.move_to(left_radius, 0.0);
+    path.line_to(template_width as f32 - right_radius, 0.0);
+    path.quad_to(
+        template_width as f32,
+        0.0,
+        template_width as f32,
+        right_radius,
+    );
+    path.line_to(template_width as f32, key.height as f32);
+    path.line_to(0.0, key.height as f32);
+    path.line_to(0.0, left_radius);
+    path.quad_to(0.0, 0.0, left_radius, 0.0);
+    path.close();
+    let path = path.finish()?;
+    let transform = tiny_skia::Transform::from_scale(key.scale as f32, key.scale as f32);
+    let mut mask = tiny_skia::Mask::new(physical_width, physical_height)?;
+    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, transform);
+    let background = background_key.background;
+    pixmap.fill(tiny_skia::Color::from_rgba8(
+        background.r,
+        background.g,
+        background.b,
+        background.a,
+    ));
+    pixmap.apply_mask(&mask);
+    let frame_pixels = pixmap.take();
+    let physical_left = (left_width * key.scale) as usize;
+    let physical_center = key.scale as usize;
+    let physical_right = (right_width * key.scale) as usize;
+    let physical_width = physical_width as usize;
+    let physical_height = physical_height as usize;
+    let left = (left_width > 0).then(|| {
+        let pixels = columns(
+            &frame_pixels,
+            physical_width,
+            physical_height,
+            0,
+            physical_left,
+        );
+        return MemoryRenderBuffer::from_slice(
+            &pixels,
+            Fourcc::Abgr8888,
+            (left_width * key.scale, key.height * key.scale),
+            key.scale,
+            Transform::Normal,
+            None,
+        );
+    });
+    let center_pixels = columns(
+        &frame_pixels,
+        physical_width,
+        physical_height,
+        physical_left,
+        physical_center,
+    );
+    let center = MemoryRenderBuffer::from_slice(
+        &center_pixels,
+        Fourcc::Abgr8888,
+        (key.scale, key.height * key.scale),
+        key.scale,
+        Transform::Normal,
+        None,
+    );
+    let right = (right_width > 0).then(|| {
+        let x = physical_left + physical_center;
+        let pixels = columns(
+            &frame_pixels,
+            physical_width,
+            physical_height,
+            x,
+            physical_right,
+        );
+        return MemoryRenderBuffer::from_slice(
+            &pixels,
+            Fourcc::Abgr8888,
+            (right_width * key.scale, key.height * key.scale),
+            key.scale,
+            Transform::Normal,
+            None,
+        );
+    });
+    return Some(ResizeBackground {
+        key: background_key,
+        left_width,
+        right_width,
+        left,
+        center,
+        right,
+        bytes: template_bytes,
+    });
+}
+
+fn columns(
+    pixels: &[u8],
+    frame_width: usize,
+    frame_height: usize,
+    x: usize,
+    width: usize,
+) -> Vec<u8> {
+    let mut result = Vec::with_capacity(width.saturating_mul(frame_height).saturating_mul(4));
+    for y in 0..frame_height {
+        let start = (y * frame_width + x) * 4;
+        result.extend_from_slice(&pixels[start..start + width * 4]);
+    }
+    return result;
 }
 
 /// Small, deterministic first-frame drawing: no font discovery or file access.
@@ -1128,17 +1301,19 @@ mod tests {
         resized.height += 12;
         let fallback = cache.buffer(1, resized.clone()).unwrap();
         assert_eq!(fallback.size, (old.width, old.height).into());
-        assert_eq!(cache.bytes, pixel_bytes(&old) + pixel_bytes(&resized));
+        let plate_bytes = (25 * resized.height * resized.scale * resized.scale * 4) as usize;
+        assert_eq!(cache.bytes, pixel_bytes(&old) + plate_bytes);
         cache.prune(&HashSet::from([1]));
-        assert_eq!(cache.bytes, pixel_bytes(&old) + pixel_bytes(&resized));
+        assert_eq!(cache.bytes, pixel_bytes(&old) + plate_bytes);
         let request = take_request(&receiver);
         let mut newest = resized.clone();
         newest.width += 80;
         assert_eq!(cache.buffer(1, newest.clone()).unwrap().size, fallback.size);
+        assert_eq!(cache.bytes, pixel_bytes(&old) + plate_bytes);
         cache.accept(Reply::Ready(request, placeholder(&resized)));
         let intermediate = cache.buffer(1, newest.clone()).unwrap();
         assert_eq!(intermediate.size, (resized.width, resized.height).into());
-        assert_eq!(cache.bytes, pixel_bytes(&resized) + pixel_bytes(&newest));
+        assert_eq!(cache.bytes, pixel_bytes(&resized) + plate_bytes);
         let request = take_request(&receiver);
         assert_eq!(request.key, newest);
         cache.accept(Reply::Ready(request, placeholder(&newest)));
@@ -1157,17 +1332,17 @@ mod tests {
         let raster = Raster::new(&old, &pixels);
         let mut resized = old.clone();
         resized.width = old.width * 3;
-        assert!(
-            raster
-                .background_for_resize(&resized, MAX_CACHE_BYTES)
-                .is_some()
-        );
+        assert!(raster.background_for_resize(&resized, MAX_CACHE_BYTES));
         let parts = raster.parts(&resized);
 
         assert!(parts.iter().all(|part| {
-            return part.source.size == part.destination.size;
+            return part.source.size.w <= part.destination.size.w
+                && part.source.size.h == part.destination.size.h;
         }));
-        assert!(parts.len() >= 2);
+        assert!(parts.iter().any(|part| {
+            return part.source.size.w == 1 && part.destination.size.w > 1;
+        }));
+        assert!(parts.len() >= 3);
 
         let covered: i64 = parts
             .iter()
@@ -1179,6 +1354,27 @@ mod tests {
                 assert!(part.destination.intersection(other.destination).is_none());
             }
         }
+    }
+
+    #[test]
+    fn narrow_resize_plates_track_the_effective_corner_radius() {
+        let old = key();
+        let raster = Raster::new(&old, &placeholder(&old).unwrap());
+        let mut narrow = old.clone();
+        narrow.width = 23;
+        assert!(raster.background_for_resize(&narrow, MAX_CACHE_BYTES));
+        assert_eq!(
+            raster.cached_resize_background(&narrow).unwrap().left_width,
+            11
+        );
+
+        let mut wider = narrow.clone();
+        wider.width = 25;
+        assert!(raster.background_for_resize(&wider, MAX_CACHE_BYTES));
+        assert_eq!(
+            raster.cached_resize_background(&wider).unwrap().left_width,
+            12
+        );
     }
 
     #[test]
@@ -1262,7 +1458,8 @@ mod tests {
         let request = take_request(&receiver);
         cache.invalidate();
         cache.accept(Reply::Ready(request, placeholder(&key)));
-        assert_eq!(cache.bytes, pixel_bytes(&old) + pixel_bytes(&key));
+        let plate_bytes = (25 * key.height * key.scale * key.scale * 4) as usize;
+        assert_eq!(cache.bytes, pixel_bytes(&old) + plate_bytes);
         assert_eq!(cache.buffer(1, key.clone()).unwrap().size, first.size);
         let request = take_request(&receiver);
         cache.prune(&HashSet::new());

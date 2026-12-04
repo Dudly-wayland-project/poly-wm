@@ -109,16 +109,50 @@ impl Raster {
         // otherwise darken the retained text and controls during a resize.
         let remaining = Rectangle::from_size(size)
             .subtract_rects(overlays.iter().map(|part| return part.destination));
-        let mut parts = remaining
-            .into_iter()
-            .map(|rect| {
-                return Part {
-                    buffer: background.clone(),
-                    source: rect,
-                    destination: rect,
-                };
-            })
-            .collect::<Vec<_>>();
+        let center_right = size.w - background.right_width;
+        let center = Rectangle::new(
+            (background.left_width, 0).into(),
+            (center_right - background.left_width, size.h).into(),
+        );
+        let left = Rectangle::new((0, 0).into(), (background.left_width, size.h).into());
+        let right = Rectangle::new(
+            (center_right, 0).into(),
+            (background.right_width, size.h).into(),
+        );
+        let mut parts = Vec::with_capacity(remaining.len().saturating_mul(3) + overlays.len());
+        for rect in remaining {
+            if let (Some(buffer), Some(destination)) =
+                (background.left.as_ref(), rect.intersection(left))
+            {
+                parts.push(Part {
+                    buffer: buffer.clone(),
+                    source: destination,
+                    destination,
+                });
+            }
+            if let Some(destination) = rect.intersection(center) {
+                parts.push(Part {
+                    buffer: background.center.clone(),
+                    source: Rectangle::new(
+                        (0, destination.loc.y).into(),
+                        (1, destination.size.h).into(),
+                    ),
+                    destination,
+                });
+            }
+            if let (Some(buffer), Some(destination)) =
+                (background.right.as_ref(), rect.intersection(right))
+            {
+                parts.push(Part {
+                    buffer: buffer.clone(),
+                    source: Rectangle::new(
+                        (destination.loc.x - center_right, destination.loc.y).into(),
+                        destination.size,
+                    ),
+                    destination,
+                });
+            }
+        }
         parts.extend(overlays);
         return parts;
     }
