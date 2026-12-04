@@ -246,9 +246,14 @@ two seconds in the background. SVG/PNG icons are resolved through the theme's
 sizes and inheritance, then Adwaita, hicolor and system fallbacks. Symbolic
 icons use the title colour; regular icons retain their colours. Missing or
 invalid icons use built-in controls. Fonts, files and desktop settings are
-handled off the compositor thread. The first frame immediately shows the bar
-and built-in controls while the title and theme icons load. Resizing and theme
-changes retain the previous raster until its replacement is ready.
+handled off the compositor thread. A common font is used to draw the first
+non-empty title before the complete system font scan, with a CJK-capable fallback
+preferred for non-ASCII titles when available. Later title changes also schedule
+a new raster. The first frame immediately shows the bar and built-in controls
+while any remaining theme work completes. Resizing and theme changes retain the
+previous raster until its replacement is ready; during width changes, cached
+text and controls keep their original size instead of being stretched with the
+frame.
 
 Layout rectangles include the title bar. Client configure sizes and window
 size rules describe the content area; Poly adds or subtracts the frame height

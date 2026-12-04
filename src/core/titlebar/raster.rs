@@ -1,6 +1,9 @@
-//! Bounded background title bar rasterization. Only owned pixels cross threads.
+//! Bounded background title bar rasterization; compositor buffers stay on the main thread.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -14,6 +17,8 @@ use smithay::utils::{Logical, Size, Transform};
 use super::BarGeometry;
 use super::theme::{Settings, Theme};
 use crate::state::State;
+
+mod frame;
 
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RASTER_BYTES: usize = 16 * 1024 * 1024;
@@ -45,6 +50,10 @@ struct Slot {
 pub struct Raster {
     pub buffer: MemoryRenderBuffer,
     pub size: Size<i32, Logical>,
+    key: Key,
+    // Returned frame clones share the slot's resize plate. Only Cache mutates
+    // it, before rendering starts, so RefCell borrows never span a callback.
+    resize_background: Rc<RefCell<Option<(Key, MemoryRenderBuffer, usize)>>>,
     bytes: usize,
 }
 
@@ -60,8 +69,44 @@ impl Raster {
                 None,
             ),
             size: (key.width, key.height).into(),
+            key: key.clone(),
+            resize_background: Rc::new(RefCell::new(None)),
             bytes: pixels.len(),
         };
+    }
+
+    fn background_for_resize(&self, key: &Key, budget: usize) -> Option<MemoryRenderBuffer> {
+        if let Some((cached, buffer, _)) = self.resize_background.borrow().as_ref() {
+            if cached == key {
+                return Some(buffer.clone());
+            }
+        }
+        let _ = self.resize_background.borrow_mut().take();
+        if pixel_bytes(key) > budget {
+            return None;
+        }
+        let pixels = placeholder(key)?;
+        let buffer = Self::new(key, &pixels).buffer;
+        *self.resize_background.borrow_mut() = Some((key.clone(), buffer.clone(), pixels.len()));
+        return Some(buffer);
+    }
+
+    fn cached_resize_background(&self, key: &Key) -> Option<MemoryRenderBuffer> {
+        return self
+            .resize_background
+            .borrow()
+            .as_ref()
+            .filter(|(cached, _, _)| return cached == key)
+            .map(|(_, buffer, _)| return buffer.clone());
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        return self.bytes.saturating_add(
+            self.resize_background
+                .borrow()
+                .as_ref()
+                .map_or(0, |(_, _, bytes)| return *bytes),
+        );
     }
 }
 
@@ -71,6 +116,11 @@ struct Request {
     generation: u64,
 }
 
+enum Work {
+    Rasterize(Request),
+    Fonts(usvg::fontdb::Database),
+}
+
 enum Reply {
     Ready(Request, Option<Vec<u8>>),
     Changed,
@@ -78,7 +128,7 @@ enum Reply {
 
 /// Main-thread buffers, capped at 32 MiB and 64 output/window pairs.
 pub struct Cache {
-    sender: SyncSender<Request>,
+    sender: SyncSender<Work>,
     slots: HashMap<(u64, i32), Slot>,
     pending: HashSet<(u64, i32)>,
     generation: u64,
@@ -95,7 +145,8 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(handle: &LoopHandle<'static, State>) -> anyhow::Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel::<Request>(32);
+        let (sender, receiver) = mpsc::sync_channel::<Work>(32);
+        let fonts_sender = sender.clone();
         let (reply, events) = channel::channel();
         handle
             .insert_source(events, |event, _, state| {
@@ -110,23 +161,37 @@ impl Cache {
             .spawn(move || {
                 // Off is the default: do not open desktop-settings connections
                 // or load fonts unless a frame actually requests pixels.
-                let Ok(first) = receiver.recv() else {
+                let Ok(Work::Rasterize(first)) = receiver.recv() else {
                     return;
                 };
-                let settings = Settings::new();
-                let mut theme = Theme::new(settings.icon_theme());
+                // Portal discovery can wait on D-Bus. Keep it independent of
+                // font shaping and window requests, including late Qt titles.
+                let settings = watch_settings();
+                let mut theme_name = Settings::file_icon_theme();
+                let mut theme = Theme::new(theme_name.clone());
                 let mut rasterizer = Rasterizer::default();
-                let pixels = rasterizer.draw(&first.key, &mut theme);
+                let pixels = rasterizer.draw_initial(&first.key, &mut theme);
                 if reply.send(Reply::Ready(first, pixels)).is_err() {
                     return;
+                }
+                if !rasterizer.start_font_scan(fonts_sender) {
+                    rasterizer.load_system_fonts();
+                    if reply.send(Reply::Changed).is_err() {
+                        return;
+                    }
                 }
                 let mut checked = Instant::now();
                 loop {
                     let request = receiver.recv_timeout(Duration::from_secs(2));
-                    if checked.elapsed() >= Duration::from_secs(2) {
-                        let name = settings.icon_theme();
-                        if theme.changed(&name) {
-                            theme = Theme::new(name);
+                    let name = settings
+                        .as_ref()
+                        .and_then(|(updates, _lifetime)| return updates.try_iter().last());
+                    if checked.elapsed() >= Duration::from_secs(2) || name.is_some() {
+                        if let Some(name) = name {
+                            theme_name = name;
+                        }
+                        if theme.changed(&theme_name) {
+                            theme = Theme::new(theme_name.clone());
                             rasterizer.icons.clear();
                             if reply.send(Reply::Changed).is_err() {
                                 break;
@@ -135,9 +200,30 @@ impl Cache {
                         checked = Instant::now();
                     }
                     match request {
-                        Ok(request) => {
-                            let pixels = rasterizer.draw(&request.key, &mut theme);
+                        Ok(Work::Rasterize(request)) => {
+                            let pixels = if !rasterizer.system_fonts_loaded {
+                                rasterizer.draw_initial(&request.key, &mut theme)
+                            } else {
+                                rasterizer.draw(&request.key, &mut theme)
+                            };
                             if reply.send(Reply::Ready(request, pixels)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Work::Fonts(fontdb)) => {
+                            let mut fontdb = fontdb;
+                            if let Some(family) = Rasterizer::load_cjk_font(&mut fontdb) {
+                                if rasterizer.cjk_family.is_none() {
+                                    rasterizer.cjk_family = Some(family);
+                                }
+                                rasterizer.cjk_fonts_loaded = true;
+                            }
+                            rasterizer.cjk_font_checked = true;
+                            if let Some(options) = &mut rasterizer.options {
+                                options.fontdb = Arc::new(fontdb);
+                            }
+                            rasterizer.system_fonts_loaded = true;
+                            if reply.send(Reply::Changed).is_err() {
                                 break;
                             }
                         }
@@ -168,7 +254,7 @@ impl Cache {
             .slots
             .values()
             .filter_map(|slot| return slot.buffer.as_ref())
-            .map(|buffer| return buffer.bytes)
+            .map(Raster::allocated_bytes)
             .sum();
         self.hover = self.hover.filter(|(id, _)| return self.alive.contains(id));
         // Keep a captured press until release, even if its window closes: that
@@ -197,6 +283,19 @@ impl Cache {
                 let pixels = placeholder(&key)?;
                 return Some(Raster::new(&key, &pixels));
             });
+        if let Some(raster) = &fallback {
+            if raster.size != (key.width, key.height).into() {
+                let plate_bytes = raster.allocated_bytes().saturating_sub(raster.bytes);
+                let budget = MAX_CACHE_BYTES.saturating_sub(self.bytes.saturating_sub(plate_bytes));
+                let _ = raster.background_for_resize(&key, budget);
+                self.bytes = self
+                    .slots
+                    .values()
+                    .filter_map(|slot| return slot.buffer.as_ref())
+                    .map(Raster::allocated_bytes)
+                    .sum();
+            }
+        }
         // One request per output/window pair may be in flight. Its completion
         // wakes the next frame, which submits the newest state if it changed.
         if self.pending.contains(&slot_id) {
@@ -206,8 +305,8 @@ impl Cache {
             .slots
             .get(&slot_id)
             .and_then(|slot| return slot.buffer.as_ref())
-            .map_or(0, |buffer| return buffer.bytes);
-        let next = fallback.as_ref().map_or(0, |buffer| return buffer.bytes);
+            .map_or(0, Raster::allocated_bytes);
+        let next = fallback.as_ref().map_or(0, Raster::allocated_bytes);
         if (self.slots.len() >= 64 && !self.slots.contains_key(&slot_id))
             || self.bytes.saturating_sub(previous).saturating_add(next) > MAX_CACHE_BYTES
         {
@@ -219,7 +318,7 @@ impl Cache {
             key: key.clone(),
             generation: self.generation,
         };
-        match self.sender.try_send(request) {
+        match self.sender.try_send(Work::Rasterize(request)) {
             Ok(()) => {
                 self.pending.insert(slot_id);
             }
@@ -253,7 +352,7 @@ impl Cache {
                     return;
                 }
                 if let Some(pixels) = pixels {
-                    let previous = slot.buffer.as_ref().map_or(0, |buffer| return buffer.bytes);
+                    let previous = slot.buffer.as_ref().map_or(0, Raster::allocated_bytes);
                     // Several outstanding replies can fit when requested but
                     // exceed the budget together. Enforce it again on arrival.
                     if self
@@ -271,9 +370,37 @@ impl Cache {
                     let key = &slot.key;
                     self.bytes = self.bytes.saturating_sub(previous);
                     slot.buffer = Some(Raster::new(key, &pixels));
-                    self.bytes += pixels.len();
+                    let current = slot.buffer.as_ref().map_or(0, Raster::allocated_bytes);
+                    self.bytes += current;
                 }
             }
+        }
+    }
+}
+
+/// The lifetime channel stops settings monitoring when the raster worker exits.
+fn watch_settings() -> Option<(mpsc::Receiver<String>, mpsc::Sender<()>)> {
+    let (sender, updates) = mpsc::sync_channel(1);
+    let (lifetime, stopped) = mpsc::channel();
+    match std::thread::Builder::new()
+        .name("poly-titlebar-settings".to_owned())
+        .spawn(move || {
+            let settings = Settings::new();
+            loop {
+                match sender.try_send(settings.icon_theme()) {
+                    Ok(()) | Err(TrySendError::Full(_)) => (),
+                    Err(TrySendError::Disconnected(_)) => return,
+                }
+                match stopped.recv_timeout(Duration::from_secs(2)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        }) {
+        Ok(_) => return Some((updates, lifetime)),
+        Err(err) => {
+            tracing::warn!("cannot monitor title bar desktop settings: {err}");
+            return None;
         }
     }
 }
@@ -433,6 +560,10 @@ fn builtin_icon(button: TitleBarButton, restored: bool, pixels: i32) -> Option<t
 struct Rasterizer {
     options: Option<usvg::Options<'static>>,
     icons: HashMap<(TitleBarButton, bool, i32), Option<(tiny_skia::Pixmap, bool)>>,
+    system_fonts_loaded: bool,
+    cjk_fonts_loaded: bool,
+    cjk_font_checked: bool,
+    cjk_family: Option<String>,
 }
 
 fn xml(text: &str) -> String {
@@ -452,10 +583,150 @@ impl Rasterizer {
     fn options(&mut self) -> &usvg::Options<'static> {
         return self.options.get_or_insert_with(|| {
             let mut options = usvg::Options::default();
-            options.fontdb_mut().load_system_fonts();
-            options.fontdb_mut().set_sans_serif_family("DejaVu Sans");
+            // A single common face makes the first title visible while the
+            // complete system font database is populated after that frame.
+            for path in [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            ] {
+                if options.fontdb_mut().load_font_file(path).is_ok() {
+                    break;
+                }
+            }
+            let family = options.fontdb.faces().find_map(|face| {
+                return face.families.first().map(|family| return family.0.clone());
+            });
+            if let Some(family) = family {
+                options.fontdb_mut().set_sans_serif_family(&family);
+                options.fontdb_mut().set_serif_family(&family);
+            }
             return options;
         });
+    }
+
+    fn scan_system_fonts(fontdb: &mut usvg::fontdb::Database) {
+        let started = Instant::now();
+        let fallback = fontdb
+            .family_name(&usvg::fontdb::Family::SansSerif)
+            .to_owned();
+        fontdb.load_system_fonts();
+        // Some Fontconfig aliases resolve back to the generic spelling, which
+        // the CSS font database cannot match to a face. Retain the quick font
+        // for unresolved generic families and unknown configured font names.
+        for family in [usvg::fontdb::Family::SansSerif, usvg::fontdb::Family::Serif] {
+            if fontdb
+                .query(&usvg::fontdb::Query {
+                    families: &[family],
+                    ..Default::default()
+                })
+                .is_none()
+            {
+                match family {
+                    usvg::fontdb::Family::SansSerif => fontdb.set_sans_serif_family(&fallback),
+                    usvg::fontdb::Family::Serif => fontdb.set_serif_family(&fallback),
+                    _ => (),
+                }
+            }
+        }
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "loaded system fonts for title bars"
+        );
+    }
+
+    fn start_font_scan(&mut self, sender: SyncSender<Work>) -> bool {
+        let mut fontdb = self.options().fontdb.as_ref().clone();
+        match std::thread::Builder::new()
+            .name("poly-titlebar-fonts".to_owned())
+            .spawn(move || {
+                Self::scan_system_fonts(&mut fontdb);
+                let _ = sender.send(Work::Fonts(fontdb));
+            }) {
+            Ok(_) => return true,
+            Err(err) => {
+                tracing::warn!("cannot start title bar font discovery: {err}");
+                return false;
+            }
+        }
+    }
+
+    fn load_system_fonts(&mut self) {
+        if self.system_fonts_loaded {
+            return;
+        }
+        let Some(options) = &mut self.options else {
+            return;
+        };
+        Self::scan_system_fonts(options.fontdb_mut());
+        self.system_fonts_loaded = true;
+    }
+
+    fn load_cjk_font(fontdb: &mut usvg::fontdb::Database) -> Option<String> {
+        for path in [
+            "/usr/share/fonts/TTF/MiSans-Regular.ttf",
+            "/usr/share/fonts/truetype/misans/MiSans-Regular.ttf",
+            "/usr/share/fonts/misans/MiSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+        ] {
+            if fontdb.faces().any(|face| {
+                return matches!(&face.source, usvg::fontdb::Source::File(file) if file == std::path::Path::new(path));
+            }) || fontdb.load_font_file(path).is_ok()
+            {
+                let faces = fontdb.faces().filter(|face| {
+                    return matches!(&face.source, usvg::fontdb::Source::File(file) if file == std::path::Path::new(path));
+                });
+                let families = faces
+                    .flat_map(|face| return face.families.iter().map(|(family, _)| family.clone()))
+                    .collect::<Vec<_>>();
+                if let Some(family) = families
+                    .iter()
+                    .find(|family| return family.contains("CJK SC"))
+                    .or_else(|| return families.first())
+                {
+                    return Some(family.clone());
+                }
+            }
+        }
+        return None;
+    }
+
+    fn cjk_family(&mut self) -> Option<String> {
+        if !self.cjk_font_checked {
+            self.cjk_font_checked = true;
+            self.cjk_family = self
+                .options
+                .as_mut()
+                .and_then(|options| return Self::load_cjk_font(options.fontdb_mut()));
+            self.cjk_fonts_loaded = self.cjk_family.is_some();
+        }
+        return self.cjk_family.clone();
+    }
+
+    fn draw_initial(&mut self, key: &Key, theme: &mut Theme) -> Option<Vec<u8>> {
+        let family = if key.title.is_ascii() {
+            None
+        } else {
+            self.cjk_family()
+        }
+        .unwrap_or_else(|| {
+            return self
+                .options()
+                .fontdb
+                .family_name(&usvg::fontdb::Family::SansSerif)
+                .to_owned();
+        });
+        let mut fallback = key.clone();
+        fallback.style.font = family;
+        return self.draw(&fallback, theme);
     }
 
     fn text_svg(key: &Key, text: &str, width: i32, foreground: Color) -> String {
@@ -472,17 +743,31 @@ impl Rasterizer {
     }
 
     fn ellipsized(&mut self, key: &Key, available: i32, foreground: Color) -> String {
+        if key.title.trim().is_empty() {
+            return String::new();
+        }
         let chars: Vec<char> = key.title.chars().take(512).collect();
+        let full: String = chars.iter().collect();
+        let svg = Self::text_svg(key, &full, 65536, foreground);
+        let Some(full_width) = usvg::Tree::from_str(&svg, self.options())
+            .ok()
+            .map(|tree| return tree.root().abs_bounding_box().width())
+        else {
+            return String::new();
+        };
+        if full_width <= 0.0 {
+            return String::new();
+        }
+        if full_width <= available as f32 {
+            return full;
+        }
         let fits = |this: &mut Self, text: &str| {
             let svg = Self::text_svg(key, text, 65536, foreground);
             return usvg::Tree::from_str(&svg, this.options()).is_ok_and(|tree| {
-                return tree.root().abs_bounding_box().width() <= available as f32;
+                let width = tree.root().abs_bounding_box().width();
+                return width > 0.0 && width <= available as f32;
             });
         };
-        let full: String = chars.iter().collect();
-        if fits(self, &full) {
-            return full;
-        }
         if !fits(self, "…") {
             return String::new();
         }
@@ -565,8 +850,15 @@ impl Rasterizer {
             &mut pixmap.as_mut(),
         );
         if geometry.title.size.w > 0 {
-            let text = self.ellipsized(key, geometry.title.size.w, foreground);
-            let svg = Self::text_svg(key, &text, width, foreground);
+            let mut title_key = key.clone();
+            let mut text = self.ellipsized(&title_key, geometry.title.size.w, foreground);
+            if text.is_empty() && !key.title.is_ascii() {
+                if let Some(family) = self.cjk_family() {
+                    title_key.style.font = family;
+                    text = self.ellipsized(&title_key, geometry.title.size.w, foreground);
+                }
+            }
+            let svg = Self::text_svg(&title_key, &text, width, foreground);
             if let Ok(tree) = usvg::Tree::from_str(&svg, self.options()) {
                 let text_width = tree.root().abs_bounding_box().width();
                 let x = (width as f32 - text_width) / 2.0;
@@ -749,7 +1041,31 @@ mod tests {
         };
     }
 
-    fn cache(capacity: usize) -> (Cache, mpsc::Receiver<Request>) {
+    fn title_pixels(key: &Key, pixels: &[u8]) -> usize {
+        let geometry = BarGeometry::new(key.width, key.height, &key.style);
+        let mut count = 0;
+        for y in 0..key.height * key.scale {
+            for x in geometry.title.loc.x * key.scale
+                ..(geometry.title.loc.x + geometry.title.size.w) * key.scale
+            {
+                let index = ((y * key.width * key.scale + x) * 4) as usize;
+                let pixel = &pixels[index..index + 4];
+                if pixel[3] > 0
+                    && pixel[..3]
+                        != [
+                            key.style.background.r,
+                            key.style.background.g,
+                            key.style.background.b,
+                        ]
+                {
+                    count += 1;
+                }
+            }
+        }
+        return count;
+    }
+
+    fn cache(capacity: usize) -> (Cache, mpsc::Receiver<Work>) {
         let (sender, receiver) = mpsc::sync_channel(capacity);
         return (
             Cache {
@@ -765,6 +1081,13 @@ mod tests {
             },
             receiver,
         );
+    }
+
+    fn take_request(receiver: &mpsc::Receiver<Work>) -> Request {
+        return match receiver.try_recv().unwrap() {
+            Work::Rasterize(request) => request,
+            Work::Fonts(_) => panic!("test cache does not enqueue font scans"),
+        };
     }
 
     #[test]
@@ -788,7 +1111,7 @@ mod tests {
         assert_eq!(cache.bytes, pixel_bytes(&key));
         key.width += 80;
         assert_eq!(cache.buffer(1, key).unwrap().size, first.size);
-        assert_eq!(receiver.try_recv().unwrap().key.width, first.size.w);
+        assert_eq!(take_request(&receiver).key.width, first.size.w);
         assert!(receiver.try_recv().is_err());
         assert_eq!(cache.pending.len(), 1);
     }
@@ -798,25 +1121,25 @@ mod tests {
         let (mut cache, receiver) = cache(1);
         let old = key();
         cache.buffer(1, old.clone()).unwrap();
-        let request = receiver.try_recv().unwrap();
+        let request = take_request(&receiver);
         cache.accept(Reply::Ready(request, placeholder(&old)));
         let mut resized = old.clone();
         resized.width *= 3;
         resized.height += 12;
         let fallback = cache.buffer(1, resized.clone()).unwrap();
         assert_eq!(fallback.size, (old.width, old.height).into());
-        assert_eq!(cache.bytes, pixel_bytes(&old));
+        assert_eq!(cache.bytes, pixel_bytes(&old) + pixel_bytes(&resized));
         cache.prune(&HashSet::from([1]));
-        assert_eq!(cache.bytes, pixel_bytes(&old));
-        let request = receiver.try_recv().unwrap();
+        assert_eq!(cache.bytes, pixel_bytes(&old) + pixel_bytes(&resized));
+        let request = take_request(&receiver);
         let mut newest = resized.clone();
         newest.width += 80;
         assert_eq!(cache.buffer(1, newest.clone()).unwrap().size, fallback.size);
         cache.accept(Reply::Ready(request, placeholder(&resized)));
         let intermediate = cache.buffer(1, newest.clone()).unwrap();
         assert_eq!(intermediate.size, (resized.width, resized.height).into());
-        assert_eq!(cache.bytes, pixel_bytes(&resized));
-        let request = receiver.try_recv().unwrap();
+        assert_eq!(cache.bytes, pixel_bytes(&resized) + pixel_bytes(&newest));
+        let request = take_request(&receiver);
         assert_eq!(request.key, newest);
         cache.accept(Reply::Ready(request, placeholder(&newest)));
         assert_eq!(
@@ -825,6 +1148,37 @@ mod tests {
         );
         assert_eq!(cache.bytes, pixel_bytes(&newest));
         assert!(cache.pending.is_empty());
+    }
+
+    #[test]
+    fn resize_fallback_keeps_title_and_controls_at_native_size() {
+        let old = key();
+        let pixels = placeholder(&old).unwrap();
+        let raster = Raster::new(&old, &pixels);
+        let mut resized = old.clone();
+        resized.width = old.width * 3;
+        assert!(
+            raster
+                .background_for_resize(&resized, MAX_CACHE_BYTES)
+                .is_some()
+        );
+        let parts = raster.parts(&resized);
+
+        assert!(parts.iter().all(|part| {
+            return part.source.size == part.destination.size;
+        }));
+        assert!(parts.len() >= 2);
+
+        let covered: i64 = parts
+            .iter()
+            .map(|part| return i64::from(part.destination.size.w * part.destination.size.h))
+            .sum();
+        assert_eq!(covered, i64::from(resized.width * resized.height));
+        for (index, part) in parts.iter().enumerate() {
+            for other in &parts[index + 1..] {
+                assert!(part.destination.intersection(other.destination).is_none());
+            }
+        }
     }
 
     #[test]
@@ -862,21 +1216,55 @@ mod tests {
     }
 
     #[test]
+    fn first_nonempty_title_rasterizes_before_system_font_scan() {
+        let mut theme = Theme::new("poly-nonexistent-test-theme".to_owned());
+        let mut rasterizer = Rasterizer::default();
+        let mut key = key();
+        key.title = "Qt title appears immediately".to_owned();
+        key.style.font = "A configured font not present in the fast fallback".to_owned();
+        let pixels = rasterizer.draw_initial(&key, &mut theme).unwrap();
+        if rasterizer.options().fontdb.faces().next().is_some() {
+            assert!(title_pixels(&key, &pixels) > 0);
+        }
+        assert!(!rasterizer.system_fonts_loaded);
+
+        let mut cjk_key = key.clone();
+        cjk_key.title = "第二窗口 标题".to_owned();
+        let pixels = rasterizer.draw_initial(&cjk_key, &mut theme).unwrap();
+        if rasterizer.cjk_fonts_loaded {
+            assert!(title_pixels(&cjk_key, &pixels) > 0);
+
+            let mut configured_font = cjk_key.clone();
+            configured_font.style.font = "DejaVu Sans".to_owned();
+            let configured_pixels = rasterizer.draw(&configured_font, &mut theme).unwrap();
+            assert_eq!(configured_pixels, pixels);
+        }
+
+        rasterizer.load_system_fonts();
+        let mut system_font_key = key.clone();
+        system_font_key.style.font = "sans-serif".to_owned();
+        let pixels = rasterizer.draw(&system_font_key, &mut theme).unwrap();
+        if rasterizer.options().fontdb.faces().next().is_some() {
+            assert!(title_pixels(&system_font_key, &pixels) > 0);
+        }
+    }
+
+    #[test]
     fn stale_and_closed_window_replies_do_not_restore_cached_pixels() {
         let (mut cache, receiver) = cache(32);
         let old = key();
         let first = cache.buffer(1, old.clone()).unwrap();
-        let request = receiver.try_recv().unwrap();
+        let request = take_request(&receiver);
         cache.accept(Reply::Ready(request, placeholder(&old)));
         let mut key = old.clone();
         key.width += 80;
         assert_eq!(cache.buffer(1, key.clone()).unwrap().size, first.size);
-        let request = receiver.try_recv().unwrap();
+        let request = take_request(&receiver);
         cache.invalidate();
         cache.accept(Reply::Ready(request, placeholder(&key)));
-        assert_eq!(cache.bytes, pixel_bytes(&old));
+        assert_eq!(cache.bytes, pixel_bytes(&old) + pixel_bytes(&key));
         assert_eq!(cache.buffer(1, key.clone()).unwrap().size, first.size);
-        let request = receiver.try_recv().unwrap();
+        let request = take_request(&receiver);
         cache.prune(&HashSet::new());
         cache.accept(Reply::Ready(request, placeholder(&key)));
         assert_eq!(cache.bytes, 0);
@@ -889,7 +1277,7 @@ mod tests {
         let (mut cache, receiver) = cache(32);
         for id in 1..=3 {
             assert!(cache.buffer(id, key()).is_some());
-            let request = receiver.try_recv().unwrap();
+            let request = take_request(&receiver);
             cache.accept(Reply::Ready(request, placeholder(&key())));
         }
         let mut key = key();
@@ -899,7 +1287,7 @@ mod tests {
             assert!(cache.buffer(id, key.clone()).is_some());
         }
         for _ in 1..=3 {
-            let request = receiver.try_recv().unwrap();
+            let request = take_request(&receiver);
             cache.accept(Reply::Ready(request, Some(vec![0; pixel_bytes(&key)])));
             assert!(cache.bytes <= MAX_CACHE_BYTES);
         }
@@ -908,6 +1296,6 @@ mod tests {
         assert!(cache.slots[&(2, key.scale)].buffer.is_some());
         assert!(cache.pending.is_empty());
         assert!(cache.buffer(1, key).is_some());
-        assert_eq!(receiver.try_recv().unwrap().slot.0, 1);
+        assert_eq!(take_request(&receiver).slot.0, 1);
     }
 }

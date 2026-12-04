@@ -1011,30 +1011,37 @@ fn push_window<R>(
             ]
             .map(|radius| return (radius * 100.0) as i32),
         };
-        if let Some(raster) = core.titlebars.buffer(managed.id, key) {
-            let element = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                local_rect.loc.to_f64().to_physical(scale),
-                &raster.buffer,
-                Some(managed.alpha),
-                Some(Rectangle::from_size(raster.size.to_f64())),
-                Some((local_rect.size.w, drawn_height.max(1)).into()),
-                Kind::Unspecified,
+        if let Some(raster) = core.titlebars.buffer(managed.id, key.clone()) {
+            let bar = Rectangle::new(
+                local_rect.loc,
+                (local_rect.size.w, drawn_height.max(1)).into(),
             );
-            match element {
-                Ok(element) => {
-                    if let Some(element) = CropRenderElement::from_element(
-                        element,
-                        scale,
-                        card_rect.to_f64().to_physical_precise_round(scale),
-                    ) {
-                        elements.push(OutputElements::TitleBar(element));
+            for part in raster.parts(&key) {
+                let destination = part.place((key.width, key.height).into(), bar);
+                let element = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    destination.loc.to_f64().to_physical(scale),
+                    &part.buffer,
+                    Some(managed.alpha),
+                    Some(part.source.to_f64()),
+                    Some(destination.size),
+                    Kind::Unspecified,
+                );
+                match element {
+                    Ok(element) => {
+                        if let Some(element) = CropRenderElement::from_element(
+                            element,
+                            scale,
+                            card_rect.to_f64().to_physical_precise_round(scale),
+                        ) {
+                            elements.push(OutputElements::TitleBar(element));
+                        }
                     }
+                    Err(err) => core.decorations.warn_once(
+                        managed.id,
+                        &format!("cannot import title bar pixels: {err:?}"),
+                    ),
                 }
-                Err(err) => core.decorations.warn_once(
-                    managed.id,
-                    &format!("cannot import title bar pixels: {err:?}"),
-                ),
             }
         }
     }

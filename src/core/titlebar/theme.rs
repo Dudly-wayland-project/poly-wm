@@ -328,6 +328,11 @@ impl Settings {
                 }
             }
         }
+        return Self::file_icon_theme();
+    }
+
+    /// Read the local preference without waiting for a portal or session bus.
+    pub fn file_icon_theme() -> String {
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| {
