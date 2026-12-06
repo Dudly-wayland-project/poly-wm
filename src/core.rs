@@ -177,6 +177,14 @@ pub struct Core {
     pub cursor_status: CursorImageStatus,
     /// Software cursor render element.
     pub cursor_element: CursorElement,
+    /// Commit counter of the last drawn cursor, so a frame that only moved the
+    /// pointer reports no damage (the cursor plane absorbs it).
+    pub cursor_commit: Option<crate::core::render::CursorCommit>,
+    /// Whether the pointer moved since the last rendered frame.
+    pub cursor_moved: bool,
+    /// The sprite the last rendered frame drew, compared by
+    /// [`Core::cursor_sprite`] to notice a move that changed nothing else.
+    pub cursor_drawn: Option<crate::core::cursor::CursorSprite>,
     /// Cursor images already turned into render buffers.
     pub pointer_images: Vec<(
         Image,
@@ -662,6 +670,9 @@ impl Core {
             cursor,
             cursor_status: CursorImageStatus::default_named(),
             cursor_element: CursorElement::default(),
+            cursor_commit: None,
+            cursor_moved: false,
+            cursor_drawn: None,
             pointer_images: Vec::new(),
             compositor_state,
             xdg_shell_state,
@@ -1008,6 +1019,23 @@ impl Core {
     pub fn queue_redraw(&mut self, output: &Output) {
         let state = self.output_state(output);
         state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
+    }
+
+    /// Note that the pointer moved since the last frame (see
+    /// [`Core::cursor_moved`]).
+    pub fn mark_cursor_moved(&mut self) {
+        self.cursor_moved = true;
+    }
+
+    /// The sprite the seat currently asks for, with the theme image resolved.
+    pub fn cursor_sprite(&self) -> Option<crate::core::cursor::CursorSprite> {
+        return self.cursor_element.sprite(&self.cursor_status);
+    }
+
+    /// Remember which sprite the frame that is about to be drawn will show.
+    pub fn mark_cursor_drawn(&mut self) {
+        let sprite = self.cursor_sprite();
+        self.cursor_drawn = sprite;
     }
 
     /// Queue a redraw of every output.

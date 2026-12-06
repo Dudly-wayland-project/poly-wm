@@ -120,6 +120,24 @@ pub struct ShadowParams {
     pub color: [f32; 4],
 }
 
+impl ShadowParams {
+    /// The sigma to use while a window is being dragged or resized.
+    ///
+    /// The shadow shader evaluates a gaussian per pixel over an area of
+    /// `3 * sigma` around the window, so a soft shadow is the most expensive
+    /// per-frame decoration. A drag repaints it at a new position every frame
+    /// and the user is watching latency, not detail, so the blur is capped at
+    /// `MOTION_SIGMA_CEILING`; the configured softness returns once motion
+    /// ends. The element keeps its configured geometry, so it never changes
+    /// size mid-drag.
+    pub fn motion_sigma(&self) -> f32 {
+        return self.sigma.min(MOTION_SIGMA_CEILING);
+    }
+}
+
+/// Softness ceiling during a drag or geometry animation, in logical pixels.
+pub const MOTION_SIGMA_CEILING: f32 = 12.0;
+
 /// The blur settings of one window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlurParams {

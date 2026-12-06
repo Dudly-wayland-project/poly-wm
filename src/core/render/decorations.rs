@@ -72,6 +72,12 @@ pub struct DecorationInputs<'a> {
     /// lowers it because a moving or resizing window is redrawn every frame,
     /// when the cost is least affordable.
     pub blur_passes: u32,
+    /// Whether the window is moving or resizing right now.
+    ///
+    /// The shadow uses a cheaper softness then (see
+    /// [`ShadowParams::motion_sigma`]); the element keeps its
+    /// configured size, so only the shader cost changes.
+    pub motion: bool,
 }
 
 /// The pass count to actually run for a window.
@@ -403,7 +409,15 @@ impl Decorations {
             return None;
         }
         let rect = inputs.rect;
+        // The element always covers the configured softness, even while
+        // motion draws a cheaper gaussian inside it: resizing the element
+        // every frame of a drag would only add more damage.
         let area = inputs.visuals.shadow_rect(rect)?;
+        let sigma = if inputs.motion {
+            params.motion_sigma()
+        } else {
+            params.sigma
+        };
         // The shadow is clipped to the workspace card like the window itself,
         // otherwise it would bleed over the gap and the adjacent card.
         let area = match inputs.clip {
@@ -415,7 +429,7 @@ impl Decorations {
             area,
             alpha: inputs.alpha,
             color: params.color,
-            sigma: params.sigma,
+            sigma,
             spread: params.spread,
             window_offset: [
                 (rect.loc.x - area.loc.x) as f32,
@@ -553,6 +567,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn motion_shadow_uses_a_capped_sigma_without_resizing_the_element() {
+        use super::super::visual::{MOTION_SIGMA_CEILING, ShadowParams};
+
+        let soft = ShadowParams {
+            sigma: 50.0,
+            spread: 5.0,
+            offset_x: 0.0,
+            offset_y: 5.0,
+            color: [0.0, 0.0, 0.0, 0.5],
+        };
+        // A very soft shadow drops to the cheap sigma while moving, but a
+        // shadow that is already cheap keeps its own value.
+        assert_eq!(soft.motion_sigma(), MOTION_SIGMA_CEILING);
+        let crisp = ShadowParams { sigma: 4.0, ..soft };
+        assert_eq!(crisp.motion_sigma(), 4.0);
+
+        // The element geometry always follows the configured softness: a drag
+        // must not resize the shadow (and damage it) every frame.
+        let visuals = WindowVisuals {
+            shadow: Some(soft),
+            ..WindowVisuals::default()
+        };
+        let rect = Rectangle::new((100, 100).into(), (400, 300).into());
+        let element = visuals.shadow_rect(rect).unwrap();
+        let area = super::super::visual::shadow_rect(rect, soft.sigma, 5, 0, 5).unwrap();
+        assert_eq!(element, area);
+        let cheap = super::super::visual::shadow_rect(rect, soft.motion_sigma(), 5, 0, 5).unwrap();
+        assert!(cheap.size.w < area.size.w);
+    }
+
+    #[test]
     fn border_geometry_grows_on_every_side() {
         let rect = Rectangle::new((10, 20).into(), (100, 50).into());
         assert_eq!(
@@ -581,6 +626,7 @@ mod tests {
             blur_region,
             xray: None,
             blur_passes: 2,
+            motion: false,
         };
     }
 

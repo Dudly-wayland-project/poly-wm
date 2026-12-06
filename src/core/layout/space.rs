@@ -13,31 +13,129 @@ struct Neighbours {
     above: Option<u64>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn sync_space(state: &mut State) -> usize {
     return sync_space_at(state, Instant::now());
 }
 
-fn placements(state: &State, now: Instant) -> Vec<(u64, Point<i32, Logical>)> {
+/// [`sync_space_at`] that reuses the placements remembered at `now`.
+///
+/// Used right after a tick or relayout already ran `windows_on_output` for the
+/// same time; the renderer's scene build then reuses the cache again, so one
+/// frame pays for the placement once.
+pub(super) fn sync_space_at_remembered(state: &mut State, now: Instant) -> usize {
+    return sync_space_inner(state, now);
+}
+
+/// Remember what a layout tick or relayout already computed for `output`.
+///
+/// The renderer's scene build runs a few microseconds later and only calls
+/// [`sync_space`] when it changed something; reusing this list means
+/// `windows_on_output` (which allocates and, for free layouts, sorts) runs once
+/// per frame instead of twice.
+#[derive(Clone, Debug)]
+pub(super) struct PlacementCache {
+    /// The scene time the list was projected at.
+    pub(super) now: Instant,
+    /// Managed windows in draw order, as produced by `windows_on_output`.
+    placed: Vec<PlacedSnapshot>,
+}
+
+/// The parts of a [`PlacedWindow`] a Space sync needs.
+#[derive(Clone, Copy, Debug)]
+struct PlacedSnapshot {
+    id: u64,
+    rect: Rectangle<i32, Logical>,
+}
+
+pub(super) fn remember(state: &mut State, output: &smithay::output::Output, now: Instant) {
+    let Some(area) = state.core.space.output_geometry(output) else {
+        return;
+    };
+    let view = state.core.layout.view(output, area, now);
+    let placed = state
+        .core
+        .layout
+        .windows_on_output(output, &view, now, &state.core.space)
+        .into_iter()
+        .map(|placed| {
+            return PlacedSnapshot {
+                id: placed.managed.id,
+                rect: placed.rect,
+            };
+        })
+        .collect();
+    state
+        .core
+        .layout
+        .placement_cache
+        .insert(output.clone(), PlacementCache { now, placed });
+}
+
+/// Refresh the remembered placement of every output at `now`.
+///
+/// Called by a layout tick or relayout before the renderer builds its scene, so
+/// the scene and the following Space sync agree on the rectangles.
+pub(super) fn remember_placements(state: &mut State, now: Instant) {
+    let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
+    for output in &outputs {
+        remember(state, output, now);
+    }
+    // Outputs that went away must not keep a list around.
+    state
+        .core
+        .layout
+        .placement_cache
+        .retain(|output, _| return outputs.contains(output));
+}
+
+fn placements(state: &mut State, now: Instant) -> Vec<(u64, Point<i32, Logical>)> {
     let mut tiled = Vec::new();
     let mut floating = Vec::new();
     let mut fullscreen = Vec::new();
-    for output in state.core.space.outputs() {
-        let Some(area) = state.core.space.output_geometry(output) else {
-            continue;
-        };
-        let view = state.core.layout.view(output, area, now);
-        for placed in state
+    let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
+    for output in outputs {
+        // A cached list computed at exactly this time cannot be stale: nothing
+        // between the layout tick that stored it and this sync changed the
+        // layout without going through another tick (which would refresh it).
+        let cached = state
             .core
             .layout
-            .windows_on_output(output, &view, now, &state.core.space)
-        {
-            let entry = (
-                placed.managed.id,
-                placed.managed.content_rect(placed.rect).loc,
-            );
-            if placed.managed.fullscreen == Some(FullscreenMode::Fullscreen) {
+            .placement_cache
+            .get(&output)
+            .filter(|cache| return cache.now == now)
+            .map(|cache| return cache.placed.clone());
+        let placed = match cached {
+            Some(placed) => placed
+                .into_iter()
+                .filter_map(|snapshot| {
+                    return state
+                        .core
+                        .layout
+                        .windows
+                        .get(&snapshot.id)
+                        .map(|managed| return (managed, snapshot.rect));
+                })
+                .collect::<Vec<_>>(),
+            None => {
+                let Some(area) = state.core.space.output_geometry(&output) else {
+                    continue;
+                };
+                let view = state.core.layout.view(&output, area, now);
+                state
+                    .core
+                    .layout
+                    .windows_on_output(&output, &view, now, &state.core.space)
+                    .into_iter()
+                    .map(|placed| return (placed.managed, placed.rect))
+                    .collect()
+            }
+        };
+        for (managed, rect) in placed {
+            let entry = (managed.id, managed.content_rect(rect).loc);
+            if managed.fullscreen == Some(FullscreenMode::Fullscreen) {
                 fullscreen.push(entry);
-            } else if placed.managed.is_tiled() && !placed.managed.maximized {
+            } else if managed.is_tiled() && !managed.maximized {
                 tiled.push(entry);
             } else {
                 floating.push(entry);
@@ -75,7 +173,12 @@ fn relocate_if_needed(state: &mut State, id: u64, location: Point<i32, Logical>)
 
 /// Return the number of native mapping, movement and stacking operations.
 /// The explicit clock keeps animation and workspace-slide regressions exact.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn sync_space_at(state: &mut State, now: Instant) -> usize {
+    return sync_space_inner(state, now);
+}
+
+fn sync_space_inner(state: &mut State, now: Instant) -> usize {
     let desired = placements(state, now);
     let known = desired
         .iter()

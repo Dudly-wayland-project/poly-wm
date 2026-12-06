@@ -17,6 +17,7 @@ use smithay::backend::renderer::element::memory::{
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{Kind, render_elements};
 use smithay::input::pointer::{CursorIcon, CursorImageAttributes, CursorImageStatus};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Physical, Point, Scale, Transform};
 use smithay::wayland::compositor::with_states;
 use tracing::{debug, warn};
@@ -212,6 +213,48 @@ render_elements! {
 pub struct CursorElement {
     buffer: Option<MemoryRenderBuffer>,
     status: CursorImageStatus,
+    /// Incremented whenever the drawn cursor moves, changes shape or changes
+    /// sprite.
+    ///
+    /// The position is deliberately *not* part of the element: giving the id
+    /// or commit counter a per-pixel position would make the damage tracker
+    /// move the hardware cursor plane on every mouse event, which costs a
+    /// KMS commit each time. A client that reads `u_cursor` instead names the
+    /// window, and its epoch already follows the position. Carrying only
+    /// shape/sprite changes means a frame with no other damage is reported as
+    /// no damage (see `OutputElements::uses_cursor_position`).
+    generation: u64,
+}
+
+/// Whether two handles refer to the same memory buffer.
+///
+/// A themed cursor buffer is immutable once created (`pointer_images` keeps one
+/// per image), so the data pointer is a stable identity for it.
+fn same_buffer(a: &MemoryRenderBuffer, b: &MemoryRenderBuffer) -> bool {
+    return std::ptr::eq(a, b);
+}
+
+/// What the compositor draws for the pointer, compared by identity.
+///
+/// A themed buffer is immutable once created (`pointer_images` keeps one per
+/// image), so buffer identity is enough to notice a shape or frame change.
+#[derive(Clone, Debug)]
+pub enum CursorSprite {
+    /// A themed shape.
+    Named(MemoryRenderBuffer),
+    /// A client-provided cursor surface.
+    Surface(WlSurface),
+}
+
+impl CursorSprite {
+    /// Whether `other` shows the same pixels at the same hotspot.
+    pub fn same_as(&self, other: &CursorSprite) -> bool {
+        return match (self, other) {
+            (CursorSprite::Named(a), CursorSprite::Named(b)) => same_buffer(a, b),
+            (CursorSprite::Surface(a), CursorSprite::Surface(b)) => a == b,
+            _ => false,
+        };
+    }
 }
 
 impl Default for CursorElement {
@@ -219,6 +262,7 @@ impl Default for CursorElement {
         return Self {
             buffer: None,
             status: CursorImageStatus::default_named(),
+            generation: 0,
         };
     }
 }
@@ -226,12 +270,45 @@ impl Default for CursorElement {
 impl CursorElement {
     /// Use this buffer for named cursors.
     pub fn set_buffer(&mut self, buffer: MemoryRenderBuffer) {
+        let changed = self
+            .buffer
+            .as_ref()
+            .is_none_or(|current| return !same_buffer(current, &buffer));
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.buffer = Some(buffer);
     }
 
     /// Update which cursor the client (or we) want drawn.
     pub fn set_status(&mut self, status: CursorImageStatus) {
+        if self.status != status {
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.status = status;
+    }
+
+    /// The identity the element reports when the drawn sprite changes.
+    ///
+    /// Only a change of sprite, not of position, bumps it. While the cursor
+    /// does not move this is stable, so the element contributes no damage.
+    pub fn generation(&self) -> u64 {
+        return self.generation;
+    }
+
+    /// The sprite that would be drawn for `status` right now.
+    ///
+    /// The named buffer is the last one `set_buffer` installed (pushes always
+    /// set both together), and a client surface is compared by identity.
+    pub fn sprite(&self, status: &CursorImageStatus) -> Option<CursorSprite> {
+        return match status {
+            CursorImageStatus::Hidden => None,
+            CursorImageStatus::Named(_) => self
+                .buffer
+                .as_ref()
+                .map(|buffer| return CursorSprite::Named(buffer.clone())),
+            CursorImageStatus::Surface(surface) => Some(CursorSprite::Surface(surface.clone())),
+        };
     }
 
     /// Build the render elements for this cursor at `location`.

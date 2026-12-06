@@ -303,6 +303,7 @@ fn on_pointer_motion<B: InputBackend>(state: &mut State, event: &B::PointerMotio
     let previous = pointer.current_location();
     let location = clamp_to_space(state, previous + delta);
     let serial = SERIAL_COUNTER.next_serial();
+    state.core.mark_cursor_moved();
     release_preferred_output(state, location);
 
     // See the absolute handler: a shape change repaints the old position too.
@@ -370,6 +371,7 @@ fn on_pointer_motion_absolute<B: InputBackend>(
     trace!("pointer motion {position:?}");
     let previous = pointer.current_location();
     let serial = SERIAL_COUNTER.next_serial();
+    state.core.mark_cursor_moved();
     release_preferred_output(state, position);
 
     // The cursor before the focus changes: when the shape (or its visibility)

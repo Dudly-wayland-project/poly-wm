@@ -868,6 +868,9 @@ impl Udev {
             return RenderResult::Skipped;
         };
 
+        // Whether this attempt has nothing to show but a moved pointer (see
+        // the note at the render call).
+        let only_moved;
         let outcome = {
             let now = core.begin_frame(output);
             let background = core
@@ -914,7 +917,7 @@ impl Udev {
             // the only placement the plane can express; whether it fits and
             // which plane to use is the DRM compositor's call.
             let cursor_plane_possible =
-                matches!(elements.first(), Some(render::OutputElements::Cursor(_)));
+                matches!(elements.first(), Some(render::OutputElements::Cursor(_, _)));
             if cursor_plane_possible {
                 frame_flags.insert(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
             }
@@ -933,6 +936,13 @@ impl Udev {
             if output_device.vrr && cursor_plane_possible {
                 frame_flags.insert(FrameFlags::SKIP_CURSOR_ONLY_UPDATES);
             }
+            // Whether this attempt has nothing to show but the pointer's new
+            // position. The cursor element carries no position in its damage
+            // (a per-pixel position would move the cursor plane on every
+            // mouse event), so the tracker reports such a frame as empty; the
+            // decision is taken here, from the scene and the input state, and
+            // the result is applied to the redraw state below.
+            only_moved = render::OutputElements::only_moved(&elements, core);
             let draw_started = Instant::now();
             let rendered = output_device.drm_output.render_frame(
                 &mut renderer,
@@ -1032,6 +1042,15 @@ impl Udev {
                     ),
                 }
                 return RenderResult::Submitted;
+            }
+            // A move-only frame is exactly the case the cursor plane is for:
+            // there is nothing to composite, so do not queue an estimated
+            // VBlank either. The new plane position is already in `next_frame`;
+            // the next `render_frame` (a client commit, an animation, or this
+            // output's estimated timer) commits it, and returning `NoDamage`
+            // keeps VRR from refreshing the panel for pointer movement alone.
+            RenderOutcome::NoDamage if only_moved => {
+                return RenderResult::NoDamage;
             }
             RenderOutcome::NoDamage | RenderOutcome::Failed => {
                 let frame_duration = frame_duration(output);

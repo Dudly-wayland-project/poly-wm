@@ -262,6 +262,10 @@ impl State {
                 self.on_output_rendered(&output, result);
             }
         }
+        // The pointer position is remembered for the next frame no matter what
+        // the output did: a move that never produced a frame is still a move
+        // the next one has to account for.
+        self.core.cursor_moved = false;
     }
 
     /// Bring client state up to date, render what is due and flush clients.

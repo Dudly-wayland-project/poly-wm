@@ -21,8 +21,8 @@ pub mod visual;
 pub use blur::{XrayBuffer, XrayCaptureElement, XrayState};
 pub use decorations::Decorations;
 pub use elements::{
-    AsGlesRenderer, OutputElements, PolyRenderer, ShaderElement, WindowClip, WindowElement,
-    WindowUniforms,
+    AsGlesRenderer, CursorCommit, OutputElements, PolyRenderer, ShaderElement, WindowClip,
+    WindowElement, WindowUniforms,
 };
 pub use shaders::Shaders;
 
@@ -231,7 +231,9 @@ where
                 rect: scaled_rect(placed.rect, open_scale),
                 layout_rect: placed.rect,
                 card: placed.card,
-                alpha: managed.alpha_at(now) * managed.visuals.opacity,
+                // One time sample for windows, shadows and blur: the
+                // placement already resolved `alpha_at(now)`.
+                alpha: placed.alpha * managed.visuals.opacity,
                 scale: open_scale,
                 fullscreen: managed.fullscreen,
                 reordering: managed.is_tiled() && LayoutManager::is_reordering(managed),
@@ -562,7 +564,7 @@ pub fn may_scan_out<R: PolyRenderer>(
     if !elements.iter().all(|element| {
         return matches!(
             element,
-            OutputElements::Window(_) | OutputElements::Cursor(_)
+            OutputElements::Window(_) | OutputElements::Cursor(_, _)
         );
     }) {
         return false;
@@ -1010,7 +1012,8 @@ fn push_window<R>(
         clip: Some(card_rect),
         blur_region: blur_region.as_deref(),
         xray,
-        blur_passes: blur_pass_budget(core),
+        blur_passes: blur_budget(core),
+        motion: motion_budget(core),
     };
     let decorations = core.decorations.prepare(&inputs, &core.shaders);
 
@@ -1432,12 +1435,18 @@ fn push_layers<R>(
 ///
 /// This is the *ceiling*: a window whose own rules ask for fewer passes keeps its
 /// lower value (see `decorations::degrade_passes`).
-fn blur_pass_budget(core: &Core) -> u32 {
+fn blur_budget(core: &Core) -> u32 {
     return blur_pass_budget_for_state(
         core.interactive_drag(),
         core.layout.animations_running(),
         core.config.general.blur.passes,
     );
+}
+
+/// Whether decorations should be drawn in their cheap form: a window is being
+/// dragged or resized, or a geometry animation is moving one every frame.
+fn motion_budget(core: &Core) -> bool {
+    return core.interactive_drag() || core.layout.animations_running();
 }
 
 fn blur_pass_budget_for_state(
@@ -1471,8 +1480,7 @@ fn layer_blur(
         return state.current_commit();
     })
     .unwrap_or_default();
-    let passes =
-        crate::core::render::decorations::degrade_passes(blur_pass_budget(core), config.passes);
+    let passes = crate::core::render::decorations::degrade_passes(blur_budget(core), config.passes);
     return Some(BlurElement::new(
         // The surface's own render element already owns the plain wayland id.
         // A blur element is a framebuffer effect, and two elements sharing one
@@ -1636,7 +1644,16 @@ pub fn push_cursor<R>(
 
     core.cursor_element.set_buffer(buffer);
     core.cursor_element.set_status(core.cursor_status.clone());
-
+    // One commit per sprite change, shared by every element of this cursor.
+    let generation = core.cursor_element.generation();
+    let commit = match &core.cursor_commit {
+        Some(commit) if commit.generation == generation => commit.clone(),
+        _ => {
+            let commit = CursorCommit::at(generation, core.cursor_commit.as_ref());
+            core.cursor_commit = Some(commit.clone());
+            commit
+        }
+    };
     let hotspot = match core.cursor_status {
         CursorImageStatus::Named(_) => named_hotspot,
         _ => cursor_hotspot(&core.cursor_status),
@@ -1648,7 +1665,39 @@ pub fn push_cursor<R>(
         core.cursor_element
             .elements(renderer, location, Scale::from(scale.fractional_scale()));
 
-    elements.extend(cursor_elements.into_iter().map(OutputElements::Cursor));
+    elements.extend(
+        cursor_elements
+            .into_iter()
+            .map(|element| return OutputElements::Cursor(element, commit.clone())),
+    );
+    // Remembered for `OutputElements::only_moved`: the next frame compares
+    // against what this one actually drew.
+    core.mark_cursor_drawn();
+}
+
+impl<R: PolyRenderer> OutputElements<R> {
+    /// Whether this frame differs from the last one only by the pointer's
+    /// position.
+    ///
+    /// Such a frame has no damage the element comparison can see, because the
+    /// cursor element only carries sprite changes (a per-pixel position would
+    /// move the cursor plane on every mouse event). The hardware cursor plane
+    /// can still show the move by itself: the backend reports `NoDamage` and
+    /// the new plane position rides along with the next commit.
+    pub fn only_moved(elements: &[OutputElements<R>], core: &Core) -> bool {
+        let cursor_first = matches!(elements.first(), Some(OutputElements::Cursor(_, _)));
+        if !cursor_first || !core.cursor_moved {
+            return false;
+        }
+        // Nothing drawn before means no frame has been compared yet.
+        let Some(drawn) = &core.cursor_drawn else {
+            return false;
+        };
+        return match core.cursor_sprite() {
+            Some(current) => drawn.same_as(&current),
+            None => false,
+        };
+    }
 }
 
 /// Tell the clients whose content is on `output` that a frame was presented.

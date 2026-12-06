@@ -559,6 +559,37 @@ impl RenderElement<GlesRenderer> for ShaderElement {
 /// A baked window fading out after its client was destroyed.
 pub type ClosingRenderElement = CropRenderElement<TextureRenderElement<GlesTexture>>;
 
+/// Whether `element` would damage itself against `commit`.
+fn element_damage_is_visible<R: PolyRenderer>(
+    element: &CursorRenderElement<R>,
+    commit: &CursorCommit,
+) -> bool {
+    return element.current_commit() != commit.commit;
+}
+
+/// The commit counter of a cursor element: bumped only when the drawn sprite
+/// changes, never when it merely moves.
+#[derive(Clone, Debug)]
+pub struct CursorCommit {
+    /// The [`crate::core::cursor::CursorElement::generation`] this commit was
+    /// made for.
+    pub generation: u64,
+    commit: CommitCounter,
+}
+
+impl CursorCommit {
+    /// A commit for `generation`, incremented from `previous` when the sprite
+    /// changed.
+    pub fn at(generation: u64, previous: Option<&CursorCommit>) -> CursorCommit {
+        let mut commit =
+            previous.map_or_else(CommitCounter::default, |previous| return previous.commit);
+        if previous.is_some_and(|previous| return previous.generation != generation) {
+            commit.increment();
+        }
+        return CursorCommit { generation, commit };
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum OutputElements<R: PolyRenderer> {
     /// A plain surface: popups, layer surfaces, the lock screen.
@@ -566,7 +597,12 @@ pub enum OutputElements<R: PolyRenderer> {
     /// A window surface, clipped and shaded.
     Window(WindowElement<R>),
     /// The software cursor.
-    Cursor(CursorRenderElement<R>),
+    ///
+    /// Carries the cursor's sprite generation so the damage tracker can tell a
+    /// sprite change from a position-only move. The position is not part of the
+    /// element: a per-pixel position would move the hardware cursor plane (and
+    /// its KMS commit) on every mouse event.
+    Cursor(CursorRenderElement<R>, CursorCommit),
     /// A solid color (background, drop indicator).
     Solid(SolidColorRenderElement),
     /// The blur backdrop of a window.
@@ -589,7 +625,7 @@ impl<R: PolyRenderer> std::fmt::Debug for OutputElements<R> {
         let name = match self {
             Self::Surface(_) => "Surface",
             Self::Window(_) => "Window",
-            Self::Cursor(_) => "Cursor",
+            Self::Cursor(_, _) => "Cursor",
             Self::Solid(_) => "Solid",
             Self::Blur(_) => "Blur",
             Self::XrayCapture(_) => "XrayCapture",
@@ -607,7 +643,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
         return match self {
             Self::Surface(element) => Element::id(element),
             Self::Window(element) => Element::id(element),
-            Self::Cursor(element) => Element::id(element),
+            Self::Cursor(element, _) => Element::id(element),
             Self::Solid(element) => Element::id(element),
             Self::Blur(element) => Element::id(element),
             Self::XrayCapture(element) => Element::id(element),
@@ -622,7 +658,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
         return match self {
             Self::Surface(element) => Element::current_commit(element),
             Self::Window(element) => Element::current_commit(element),
-            Self::Cursor(element) => Element::current_commit(element),
+            Self::Cursor(_, commit) => return commit.commit,
             Self::Solid(element) => Element::current_commit(element),
             Self::Blur(element) => Element::current_commit(element),
             Self::XrayCapture(element) => Element::current_commit(element),
@@ -637,7 +673,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
         return match self {
             Self::Surface(element) => Element::src(element),
             Self::Window(element) => Element::src(element),
-            Self::Cursor(element) => Element::src(element),
+            Self::Cursor(element, _) => Element::src(element),
             Self::Solid(element) => Element::src(element),
             Self::Blur(element) => Element::src(element),
             Self::XrayCapture(element) => Element::src(element),
@@ -652,7 +688,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
         return match self {
             Self::Surface(element) => Element::transform(element),
             Self::Window(element) => Element::transform(element),
-            Self::Cursor(element) => Element::transform(element),
+            Self::Cursor(element, _) => Element::transform(element),
             Self::Solid(element) => Element::transform(element),
             Self::Blur(element) => Element::transform(element),
             Self::XrayCapture(element) => Element::transform(element),
@@ -667,7 +703,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
         return match self {
             Self::Surface(element) => Element::geometry(element, scale),
             Self::Window(element) => Element::geometry(element, scale),
-            Self::Cursor(element) => Element::geometry(element, scale),
+            Self::Cursor(element, _) => Element::geometry(element, scale),
             Self::Solid(element) => Element::geometry(element, scale),
             Self::Blur(element) => Element::geometry(element, scale),
             Self::XrayCapture(element) => Element::geometry(element, scale),
@@ -686,7 +722,17 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
         return match self {
             Self::Surface(element) => element.damage_since(scale, commit),
             Self::Window(element) => element.damage_since(scale, commit),
-            Self::Cursor(element) => element.damage_since(scale, commit),
+            Self::Cursor(element, commit) => {
+                // The element's own id follows the sprite: a new themed image
+                // gets a new buffer (and id), so the default comparison already
+                // repaints the new sprite. A move alone keeps the id and the
+                // commit, and contributes no damage.
+                return if element_damage_is_visible(element, commit) {
+                    element.damage_since(scale, Some(commit.commit))
+                } else {
+                    DamageSet::default()
+                };
+            }
             Self::Solid(element) => element.damage_since(scale, commit),
             Self::Blur(element) => element.damage_since(scale, commit),
             Self::XrayCapture(element) => element.damage_since(scale, commit),
@@ -701,7 +747,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
         return match self {
             Self::Surface(element) => Element::opaque_regions(element, scale),
             Self::Window(element) => Element::opaque_regions(element, scale),
-            Self::Cursor(element) => Element::opaque_regions(element, scale),
+            Self::Cursor(element, _) => Element::opaque_regions(element, scale),
             Self::Solid(element) => Element::opaque_regions(element, scale),
             Self::Blur(element) => Element::opaque_regions(element, scale),
             Self::XrayCapture(element) => Element::opaque_regions(element, scale),
@@ -716,7 +762,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
         return match self {
             Self::Surface(element) => Element::alpha(element),
             Self::Window(element) => Element::alpha(element),
-            Self::Cursor(element) => Element::alpha(element),
+            Self::Cursor(element, _) => Element::alpha(element),
             Self::Solid(element) => Element::alpha(element),
             Self::Blur(element) => Element::alpha(element),
             Self::XrayCapture(element) => Element::alpha(element),
@@ -731,7 +777,7 @@ impl<R: PolyRenderer> Element for OutputElements<R> {
         return match self {
             Self::Surface(element) => Element::kind(element),
             Self::Window(element) => Element::kind(element),
-            Self::Cursor(element) => Element::kind(element),
+            Self::Cursor(element, _) => Element::kind(element),
             Self::Solid(element) => Element::kind(element),
             Self::Blur(element) => Element::kind(element),
             Self::XrayCapture(element) => Element::kind(element),
@@ -771,7 +817,7 @@ where
             Self::Window(element) => {
                 RenderElement::<R>::draw(element, frame, src, dst, damage, opaque_regions, cache)
             }
-            Self::Cursor(element) => {
+            Self::Cursor(element, _) => {
                 RenderElement::<R>::draw(element, frame, src, dst, damage, opaque_regions, cache)
             }
             Self::Solid(element) => {
@@ -824,7 +870,7 @@ where
         return match self {
             Self::Surface(element) => element.underlying_storage(renderer),
             Self::Window(element) => element.underlying_storage(renderer),
-            Self::Cursor(element) => element.underlying_storage(renderer),
+            Self::Cursor(element, _) => element.underlying_storage(renderer),
             Self::Toast(element) => element.underlying_storage(renderer),
             Self::TitleBar(element) => element.underlying_storage(renderer),
             _ => None,

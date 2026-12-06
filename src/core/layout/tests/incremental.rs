@@ -668,3 +668,37 @@ fn cursor_motion_queues_only_the_outputs_under_the_pointer() {
     assert!(!queued(&mut state, &first));
     assert!(!queued(&mut state, &second));
 }
+
+#[test]
+fn remembered_placements_are_reused_only_for_the_same_instant() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, _ids) = map_windows(&mut display, &mut state, 3);
+    let now = Instant::now();
+    // Nothing is remembered yet: the sync projects the layout itself, and a
+    // second one at the same instant finds everything in place.
+    super::super::space::sync_space_at(&mut state, now);
+    assert_eq!(super::super::space::sync_space_at(&mut state, now), 0);
+
+    let output = state.core.space.outputs().next().unwrap().clone();
+    super::super::space::remember(&mut state, &output, now);
+    assert!(state.core.layout.placement_cache.contains_key(&output));
+
+    // A sync at the remembered instant reuses the cache and is a no-op.
+    assert_eq!(super::super::space::sync_space_at(&mut state, now), 0);
+
+    // A different instant must not reuse it (the projection would be stale).
+    state.core.layout.placement_cache.clear();
+    let later = now + Duration::from_millis(100);
+    assert_eq!(super::super::space::sync_space_at(&mut state, later), 0);
+    assert!(
+        !state
+            .core
+            .layout
+            .placement_cache
+            .get(&output)
+            .is_some_and(|cache| {
+                return cache.now == later;
+            }),
+        "a sync without a remembered list must not pretend it had one"
+    );
+}

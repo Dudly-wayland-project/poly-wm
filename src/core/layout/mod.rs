@@ -38,7 +38,9 @@ use smithay::wayland::seat::WaylandFocus as _;
 use smithay::wayland::shell::xdg::{SurfaceCachedState, XdgToplevelSurfaceData};
 use tracing::{debug, trace, warn};
 
+#[cfg(test)]
 use self::space::sync_space;
+use self::space::{remember, remember_placements, sync_space_at_remembered};
 use crate::core::focus::{set_window_focus, update_keyboard_focus};
 use crate::core::handlers::layer_shell::work_area;
 use crate::core::handlers::misc::window_title_and_app_id;
@@ -591,6 +593,10 @@ pub struct PlacedWindow<'a> {
     /// compositor coordinates. Windows are clipped to it so a floating window
     /// cannot paint over a neighbouring card.
     pub card: Rectangle<i32, Logical>,
+    /// `alpha_at(now)` for the `now` the placement was computed with. Windows,
+    /// their shadows and their blur are all drawn from it so one scene cannot
+    /// sample two slightly different animation times.
+    pub alpha: f32,
 }
 
 /// One workspace of one output, as reported over IPC.
@@ -704,6 +710,10 @@ pub struct LayoutManager {
     /// Last locations written to Space; membership and order remain owned by
     /// Space itself. Direct initial mapping updates this cache too.
     space_locations: HashMap<u64, Point<i32, Logical>>,
+    /// Per-output placements the last sync used, so a Space sync that follows
+    /// a relayout or tick can reuse them instead of recomputing
+    /// `windows_on_output` for every output.
+    placement_cache: HashMap<smithay::output::Output, space::PlacementCache>,
     /// Focus used by the last arrangement. Scripts see global `ctx.focused`.
     layout_focus: Option<u64>,
     warned: HashSet<String>,
@@ -745,6 +755,7 @@ impl LayoutManager {
             animations_running: false,
             dirty_space: false,
             space_locations: HashMap::new(),
+            placement_cache: HashMap::new(),
             layout_focus: None,
             warned: HashSet::new(),
             closing: Vec::new(),
@@ -1014,6 +1025,7 @@ impl LayoutManager {
                 managed,
                 rect,
                 card: card.rect,
+                alpha: managed.alpha_at(now),
             });
         }
         for (index, workspace) in layout.workspaces.iter().enumerate() {
@@ -1878,7 +1890,13 @@ impl LayoutManager {
         }
 
         apply_desired_scoped(state, desired, &affected, now);
-        sync_space(state);
+        // The renderer builds the scene for this frame at the same instant,
+        // so remember what was just arranged and let both reuse it.
+        let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
+        for output in &outputs {
+            remember(state, output, now);
+        }
+        sync_space_at_remembered(state, now);
     }
 
     /// The rectangles the active layout gives every window of one workspace.
@@ -3257,7 +3275,8 @@ impl LayoutManager {
             state.core.metrics.animation_epoch = state.core.metrics.animation_epoch.wrapping_add(1);
         }
         if animating_now || was_animating || state.core.layout.dirty_space {
-            sync_space(state);
+            remember_placements(state, now);
+            sync_space_at_remembered(state, now);
         }
         // Every output has to drop its own finished switch: `.any` would
         // short-circuit and leave the other outputs with a stale transition.
