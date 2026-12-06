@@ -411,7 +411,21 @@ pub(crate) fn take_closing_snapshot(
         return None;
     }
     let now = std::time::Instant::now();
-    let (id, output, workspace, tiled, fullscreen, rect, alpha, open_scale, visuals, window) = {
+    let (
+        id,
+        output,
+        workspace,
+        tiled,
+        fullscreen,
+        rect,
+        alpha,
+        open_scale,
+        visuals,
+        window,
+        title_bar_height,
+        can_maximize,
+        maximized,
+    ) = {
         let managed = state.core.layout.by_root(root)?;
         // A minimized window is not on screen: there is no frame to bake, and
         // closing it must not pop a snapshot out of nowhere.
@@ -433,6 +447,9 @@ pub(crate) fn take_closing_snapshot(
             managed.open_scale_at(now),
             managed.visuals.clone(),
             managed.window.clone(),
+            managed.title_bar_height(),
+            managed.can_maximize(),
+            managed.maximized,
         )
     };
     let output_geometry = state.core.space.output_geometry(&output)?;
@@ -450,6 +467,9 @@ pub(crate) fn take_closing_snapshot(
                 .layout
                 .by_root(root)
                 .and_then(|managed| return managed.fullscreen),
+            title_bar_height,
+            can_maximize,
+            maximized,
             visuals,
         };
         let crate::state::State { backend, core, .. } = state;

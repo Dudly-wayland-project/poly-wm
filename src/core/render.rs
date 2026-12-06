@@ -28,6 +28,7 @@ pub use shaders::Shaders;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::Fourcc;
@@ -65,6 +66,8 @@ use smithay::wayland::background_effect::BackgroundEffectSurfaceCachedState;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::wlr_layer::Layer;
 use tracing::{debug, warn};
+
+use poly_config::TitleBar;
 
 use crate::core::Core;
 use crate::core::DragHintKey;
@@ -200,9 +203,45 @@ where
     let scale = output.current_scale().fractional_scale();
     let time = core.start_time.elapsed().as_secs_f32();
 
-    // Snapshot the windows so rendering does not hold a borrow of the layout
-    // while the fullscreen backgrounds and the decoration cache are updated.
     let view = core.layout.view(output, output_geometry, now);
+
+    // Snapshot the placement before anything below mutates `core` (the xray
+    // capture, the decoration cache and the title bars all need `&mut Core`).
+    // These copies are what makes the rest of this function borrow-free.
+    let mut specs: Vec<RenderWindowSpec> = Vec::new();
+    {
+        let placed = core
+            .layout
+            .windows_on_output(output, &view, now, &core.space);
+        for placed in placed {
+            let managed = placed.managed;
+            // Workspaces that are off screen (or cards that the current zoom
+            // keeps outside the output) cost nothing. During a slide both
+            // cards overlap the output and are drawn.
+            if placed.rect.intersection(output_geometry).is_none() {
+                continue;
+            }
+            let open_scale = managed.open_scale_at(now);
+            // Anything the draw needs that changes while the window is in the
+            // layout is copied here; the visuals are read below.
+            specs.push(RenderWindowSpec {
+                id: managed.id,
+                window: managed.window.clone(),
+                root: managed.root.clone(),
+                rect: scaled_rect(placed.rect, open_scale),
+                layout_rect: placed.rect,
+                card: placed.card,
+                alpha: managed.alpha_at(now) * managed.visuals.opacity,
+                scale: open_scale,
+                fullscreen: managed.fullscreen,
+                reordering: managed.is_tiled() && LayoutManager::is_reordering(managed),
+                title_bar_height: managed.title_bar_height(),
+                can_maximize: managed.can_maximize(),
+                maximized: managed.maximized,
+                visuals: managed.visuals.clone(),
+            });
+        }
+    }
 
     // The shared xray backdrop: one blurred copy of the wallpaper per output.
     // Everything that decides its content is snapshotted here, so a still
@@ -222,50 +261,6 @@ where
         core.xray_buffers.remove(output);
         None
     };
-    let mut fullscreen = Vec::new();
-    let mut floating = Vec::new();
-    let mut dragging = Vec::new();
-    let mut tiled = Vec::new();
-    for placed in core
-        .layout
-        .windows_on_output(output, &view, now, &core.space)
-    {
-        let managed = placed.managed;
-        // Workspaces that are off screen (or cards that the current zoom keeps
-        // outside the output) cost nothing. During a slide both cards overlap
-        // the output and are drawn.
-        if placed.rect.intersection(output_geometry).is_none() {
-            continue;
-        }
-        let open_scale = managed.open_scale_at(now);
-        // `placed.rect` is the workspace projection of the layout rectangle.
-        // Do not use `managed.open_rect_at` here: that is still in layout
-        // coordinates, and would draw every workspace at the active card's
-        // position. Scale the projected rectangle around
-        // its own centre for the opening animation instead.
-        let rect = scaled_rect(placed.rect, open_scale);
-        let entry = RenderWindow {
-            id: managed.id,
-            window: managed.window.clone(),
-            root: managed.root.clone(),
-            rect,
-            card: placed.card,
-            // Window opacity multiplies the open/close animation alpha.
-            alpha: managed.alpha_at(now) * managed.visuals.opacity,
-            scale: open_scale,
-            fullscreen: managed.fullscreen,
-            reordering: managed.is_tiled() && LayoutManager::is_reordering(managed),
-            visuals: managed.visuals.clone(),
-        };
-        match managed.fullscreen {
-            Some(FullscreenMode::Fullscreen) => fullscreen.push(entry),
-            // A reordering tiled window follows the pointer and belongs on top
-            // of the regular tiled stack, like a floating window.
-            _ if entry.reordering => dragging.push(entry),
-            _ if managed.is_tiled() && !managed.maximized => tiled.push(entry),
-            _ => floating.push(entry),
-        }
-    }
 
     // Front to back. The cursor is already first. Overlay layers always stay
     // above a fullscreen window; Top layers can be covered by it.
@@ -280,6 +275,26 @@ where
         xray.as_ref(),
     );
     push_toasts(&mut elements, core, renderer, output, scale);
+    // From here the draws can take `&mut Core`: the group by the same rules as
+    // before, but the specs no longer borrow the layout.
+    let mut fullscreen: Vec<RenderWindow> = Vec::new();
+    let mut floating: Vec<RenderWindow> = Vec::new();
+    let mut dragging: Vec<RenderWindow> = Vec::new();
+    let mut tiled: Vec<RenderWindow> = Vec::new();
+    for spec in specs {
+        let reordering = spec.reordering;
+        let fullscreen_mode = spec.fullscreen;
+        let maximized = spec.maximized;
+        let entry = spec.into_window();
+        match fullscreen_mode {
+            Some(FullscreenMode::Fullscreen) => fullscreen.push(entry),
+            // A reordering tiled window follows the pointer and belongs on
+            // top of the regular tiled stack, like a floating window.
+            _ if reordering => dragging.push(entry),
+            _ if !maximized => tiled.push(entry),
+            _ => floating.push(entry),
+        }
+    }
     let cover_top = core.config.fullscreen.cover_top_layer && !fullscreen.is_empty();
     if !cover_top {
         push_layers(
@@ -307,7 +322,7 @@ where
         ClosingGroup::Fullscreen,
         now,
     );
-    for managed in fullscreen.iter().rev() {
+    for managed in fullscreen.iter_mut().rev() {
         push_window(
             &mut elements,
             core,
@@ -352,7 +367,7 @@ where
         ClosingGroup::Floating,
         now,
     );
-    for managed in floating.iter().rev() {
+    for managed in floating.iter_mut().rev() {
         push_window(
             &mut elements,
             core,
@@ -365,7 +380,7 @@ where
             xray.as_ref(),
         );
     }
-    for managed in dragging.iter().rev() {
+    for managed in dragging.iter_mut().rev() {
         push_window(
             &mut elements,
             core,
@@ -391,7 +406,7 @@ where
         ClosingGroup::Tiled,
         now,
     );
-    for managed in tiled.iter().rev() {
+    for managed in tiled.iter_mut().rev() {
         push_window(
             &mut elements,
             core,
@@ -594,6 +609,50 @@ fn scaled_rect(rect: Rectangle<i32, Logical>, scale: f64) -> Rectangle<i32, Logi
     return Rectangle::new(loc.to_i32_round(), size.to_i32_round());
 }
 
+/// One window's contribution to an output's scene, copied from the layout.
+///
+/// The copy exists to end the borrow of `Core`: everything after the snapshot
+/// in [`output_elements`] takes `&mut Core` (xray capture, decoration cache,
+/// title bars), so the scene list cannot carry references into the layout.
+#[derive(Clone)]
+struct RenderWindowSpec {
+    id: u64,
+    window: smithay::desktop::Window,
+    root: WlSurface,
+    rect: Rectangle<i32, Logical>,
+    layout_rect: Rectangle<i32, Logical>,
+    card: Rectangle<i32, Logical>,
+    alpha: f32,
+    scale: f64,
+    fullscreen: Option<FullscreenMode>,
+    reordering: bool,
+    title_bar_height: i32,
+    can_maximize: bool,
+    maximized: bool,
+    visuals: WindowVisuals,
+}
+
+impl RenderWindowSpec {
+    fn into_window(self) -> RenderWindow {
+        return RenderWindow {
+            id: self.id,
+            window: self.window,
+            root: self.root,
+            rect: self.rect,
+            layout_rect: self.layout_rect,
+            card: self.card,
+            alpha: self.alpha,
+            scale: self.scale,
+            fullscreen: self.fullscreen,
+            title_bar_height: self.title_bar_height,
+            can_maximize: self.can_maximize,
+            maximized: self.maximized,
+            title: None,
+            visuals: self.visuals,
+        };
+    }
+}
+
 /// A window snapshot used while building one output's element list.
 struct RenderWindow {
     id: u64,
@@ -601,6 +660,9 @@ struct RenderWindow {
     root: WlSurface,
     /// The drawn rectangle, in compositor coordinates.
     rect: Rectangle<i32, Logical>,
+    /// The workspace-local window rectangle before the opening scale; `rect`
+    /// is this scaled around its centre (hit regions use it).
+    layout_rect: Rectangle<i32, Logical>,
     /// The workspace card the window belongs to, in compositor coordinates.
     card: Rectangle<i32, Logical>,
     /// Opacity times the animation alpha.
@@ -608,9 +670,56 @@ struct RenderWindow {
     /// Content scale of the opening animation (`1.0` when settled).
     scale: f64,
     fullscreen: Option<FullscreenMode>,
-    /// Tiled window currently following the pointer.
-    reordering: bool,
+    /// The layout's decoration height. Rendering and hit testing share it;
+    /// resolving it again would repeat a lock on every frame.
+    title_bar_height: i32,
+    /// Whether size hints allow maximize.
+    can_maximize: bool,
+    /// Whether the window is maximized.
+    maximized: bool,
+    /// Title bar identity of the last frame; reused instead of cloning the
+    /// style for every window on every frame.
+    title: Option<TitleBarKey>,
+    /// The window's resolved visuals.
     visuals: WindowVisuals,
+}
+
+/// The title bar identity of one window, kept across frames by [`RenderWindow`].
+///
+/// The cached raster compares titles by value, so the renderer only has to
+/// rebuild this when the identity actually differs from the previous frame.
+#[derive(Debug)]
+pub struct TitleBarKey {
+    /// Title, already capped at the rasterizer's character limit.
+    pub title: Arc<str>,
+    /// Resolved title bar style.
+    pub style: Arc<TitleBar>,
+}
+
+impl PartialEq for TitleBarKey {
+    fn eq(&self, other: &TitleBarKey) -> bool {
+        return Arc::ptr_eq(&self.title, &other.title) && *self.style == *other.style;
+    }
+}
+
+/// Trim a title to the raster's character cap when an allocation is copied.
+///
+/// `raster::Key` stays identical to what `.chars().take(512)` produced; this
+/// simply avoids a fresh string when the title is short enough.
+pub(crate) fn capped_title(title: &Arc<str>) -> Arc<str> {
+    // The rasterizer takes the first 512 characters of the key's title, so
+    // anything beyond that cannot change the pixels.
+    let mut cut = title.len();
+    for (index, (offset, _)) in title.char_indices().enumerate() {
+        if index >= 512 {
+            cut = offset;
+            break;
+        }
+    }
+    if cut == title.len() {
+        return title.clone();
+    }
+    return Arc::from(&title[..cut]);
 }
 
 /// Add the niri-style tiled drag drop indicator: a translucent slot without a
@@ -811,7 +920,7 @@ fn push_window<R>(
     elements: &mut Vec<OutputElements<R>>,
     core: &mut Core,
     renderer: &mut R,
-    managed: &RenderWindow,
+    managed: &mut RenderWindow,
     output_geometry: Rectangle<i32, Logical>,
     scale: f64,
     time: f32,
@@ -827,11 +936,11 @@ fn push_window<R>(
     let geometry = managed.window.geometry();
     // Output-local logical rectangle of the drawn window.
     let local_rect = Rectangle::new(managed.rect.loc - output_geometry.loc, managed.rect.size);
-    let title_height = if managed.fullscreen.is_some() {
-        0
-    } else {
-        crate::core::titlebar::height(&managed.window, &managed.visuals)
-    };
+    // The decorated height was resolved from the negotiation preference while
+    // the window entered the layout (`LayoutManager` sets it once per window);
+    // rendering and hit testing agree with it, and re-reading the preference
+    // here would repeat a lock and a state lookup on every frame.
+    let title_height = managed.title_bar_height;
     let drawn_height = (f64::from(title_height) * managed.scale).round() as i32;
     let content_rect = crate::core::titlebar::content_rect(local_rect, drawn_height);
     // Output-local card of this window's workspace. Windows and their shadows
@@ -867,7 +976,7 @@ fn push_window<R>(
         .last_window_focus
         .as_ref()
         .is_some_and(|root| return root == &managed.root);
-    let cursor = window_cursor(core, managed.rect);
+    let cursor = window_cursor(core, managed.layout_rect);
 
     // `ext-background-effect-v1`: the client may ask for only part of its window
     // to be blurred. `general.blur.enable` stays the master switch — it decides
@@ -977,24 +1086,42 @@ fn push_window<R>(
     }
 
     if title_height > 0 {
-        let state = core.layout.by_window(&managed.window);
         let raster_width = (f64::from(local_rect.size.w) / managed.scale.max(0.01))
             .round()
             .max(1.0) as i32;
+        let title;
+        let style;
+        match &managed.title {
+            Some(identity) => {
+                title = Arc::clone(&identity.title);
+                style = Arc::clone(&identity.style);
+            }
+            None => {
+                // Only a window that paints a title bar pays for reading its
+                // role data; the identity is kept for the next frame.
+                let identity = TitleBarKey {
+                    title: capped_title(
+                        &crate::core::handlers::misc::window_title_and_app_id(&managed.window)
+                            .title
+                            .unwrap_or_default()
+                            .into(),
+                    ),
+                    style: Arc::new(managed.visuals.title_bar.clone()),
+                };
+                title = Arc::clone(&identity.title);
+                style = Arc::clone(&identity.style);
+                managed.title = Some(identity);
+            }
+        }
         let key = crate::core::titlebar::raster::Key {
             width: raster_width,
             height: title_height,
             scale: scale.ceil().clamp(1.0, 4.0) as i32,
-            title: crate::core::handlers::misc::window_title_and_app_id(&managed.window)
-                .title
-                .unwrap_or_default()
-                .chars()
-                .take(512)
-                .collect(),
-            style: managed.visuals.title_bar.clone(),
+            title,
+            style,
             focused,
-            maximized: state.is_some_and(|window| return window.maximized),
-            can_maximize: state.is_some_and(|window| return window.can_maximize()),
+            maximized: managed.maximized,
+            can_maximize: managed.can_maximize,
             hover: core
                 .titlebars
                 .hover
@@ -1297,19 +1424,31 @@ fn push_layers<R>(
 /// the blur textures every frame.
 /// The blur pass budget while the compositor is in its current state.
 ///
-/// A drag redraws a window at a new position every frame, which is the most
-/// expensive frame the compositor produces, and it is also the moment the user is
-/// watching latency rather than detail. On a GPU that cannot keep up, dropping to
-/// a single pass keeps the drag responsive; the configured value applies the rest
-/// of the time, so nothing looks different once the drag ends.
+/// A drag or geometry animation redraws a window at a new size or position every
+/// frame, which is the most expensive frame the compositor produces, and it is
+/// also the moment the user is watching latency rather than detail. Dropping to
+/// a single pass avoids spending the configured blur cost on every animation
+/// frame; the configured value applies again once motion ends.
 ///
 /// This is the *ceiling*: a window whose own rules ask for fewer passes keeps its
 /// lower value (see `decorations::degrade_passes`).
 fn blur_pass_budget(core: &Core) -> u32 {
-    if core.interactive_drag() {
+    return blur_pass_budget_for_state(
+        core.interactive_drag(),
+        core.layout.animations_running(),
+        core.config.general.blur.passes,
+    );
+}
+
+fn blur_pass_budget_for_state(
+    interactive_drag: bool,
+    animation_running: bool,
+    configured: u32,
+) -> u32 {
+    if interactive_drag || animation_running {
         return 1;
     }
-    return core.config.general.blur.passes.clamp(1, 16);
+    return configured.clamp(1, 16);
 }
 
 fn layer_blur(
@@ -1618,6 +1757,12 @@ pub struct SnapshotWindow {
     pub scale: f64,
     /// Fullscreen state, so borders are omitted like in the live frame.
     pub fullscreen: Option<FullscreenMode>,
+    /// Reserved decoration height, as the layout resolved it.
+    pub title_bar_height: i32,
+    /// Whether size hints allow maximize.
+    pub can_maximize: bool,
+    /// Maximized state, for the title bar glyphs.
+    pub maximized: bool,
     /// Resolved decorations and shader selection.
     pub visuals: WindowVisuals,
 }
@@ -1664,16 +1809,23 @@ pub fn snapshot_window(
         )),
         window.rect.size,
     );
-    let entry = RenderWindow {
+    let mut entry = RenderWindow {
         id: window.id,
         window: window.window.clone(),
         root: window.root.clone(),
         rect: screen_rect,
+        layout_rect: window.rect,
         card: output_geometry,
         alpha: window.alpha,
         scale: window.scale,
         fullscreen: window.fullscreen,
-        reordering: false,
+        // A snapshot is rendered after the window left the layout; its
+        // title bar state comes from the snapshot itself.
+        title_bar_height: window.title_bar_height,
+        can_maximize: window.can_maximize,
+        maximized: window.maximized,
+        // Filled in by the draw, exactly like a live window.
+        title: None,
         visuals: window.visuals.clone(),
     };
     let mut elements = Vec::new();
@@ -1681,7 +1833,7 @@ pub fn snapshot_window(
         &mut elements,
         core,
         renderer,
-        &entry,
+        &mut entry,
         output_geometry,
         output_scale,
         time,
@@ -2141,6 +2293,15 @@ mod tests {
 
     fn physical(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
         return Rectangle::new(Point::from((x, y)), Size::from((w, h)));
+    }
+
+    #[test]
+    fn blur_pass_budget_drops_during_motion_and_restores_afterward() {
+        assert_eq!(blur_pass_budget_for_state(false, true, 4), 1);
+        assert_eq!(blur_pass_budget_for_state(true, false, 4), 1);
+        assert_eq!(blur_pass_budget_for_state(false, false, 4), 4);
+        assert_eq!(blur_pass_budget_for_state(false, false, 0), 1);
+        assert_eq!(blur_pass_budget_for_state(false, false, 20), 16);
     }
 
     #[test]

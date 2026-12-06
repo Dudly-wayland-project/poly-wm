@@ -58,7 +58,7 @@ fn stack(state: &State) -> Vec<u64> {
         .collect();
 }
 
-pub(super) fn second_output(state: &mut State) -> smithay::output::Output {
+pub(crate) fn second_output(state: &mut State) -> smithay::output::Output {
     use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
     let output = Output::new(
         "second".to_owned(),
@@ -616,4 +616,55 @@ fn sliding_workspaces_only_relocate_windows_and_finish_at_exact_targets() {
         );
     }
     assert_eq!(super::super::space::sync_space_at(&mut state, end), 0);
+}
+
+#[test]
+fn cursor_motion_queues_only_the_outputs_under_the_pointer() {
+    use crate::core::input::queue_cursor_redraw_for_test;
+
+    let (_event_loop, _display, mut state) = headless();
+    let first = state.core.space.outputs().next().unwrap().clone();
+    let second = second_output(&mut state);
+    let first_geometry = state.core.space.output_geometry(&first).unwrap();
+    let second_geometry = state.core.space.output_geometry(&second).unwrap();
+    let inside_first = Point::<f64, Logical>::from((
+        first_geometry.loc.x as f64 + 10.0,
+        first_geometry.loc.y as f64 + 10.0,
+    ));
+    let inside_second = Point::<f64, Logical>::from((
+        second_geometry.loc.x as f64 + 10.0,
+        second_geometry.loc.y as f64 + 10.0,
+    ));
+
+    fn queued(state: &mut State, output: &smithay::output::Output) -> bool {
+        return state.core.output_state(output).redraw_state.is_queued();
+    }
+
+    fn idle(state: &mut State, output: &smithay::output::Output) {
+        state.core.output_state(output).redraw_state = Default::default();
+    }
+
+    // Inside one output: only that output repaints.
+    queue_cursor_redraw_for_test(&mut state, inside_first, inside_first, true);
+    assert!(queued(&mut state, &first));
+    assert!(!queued(&mut state, &second));
+
+    // Crossing into the other output repaints both: the cursor has to be
+    // erased where it was and drawn where it is.
+    idle(&mut state, &first);
+    queue_cursor_redraw_for_test(&mut state, inside_first, inside_second, false);
+    assert!(queued(&mut state, &first));
+    assert!(queued(&mut state, &second));
+
+    // A cursor that changed shape at the same position still repaints.
+    idle(&mut state, &first);
+    queue_cursor_redraw_for_test(&mut state, inside_first, inside_first, true);
+    assert!(queued(&mut state, &first));
+
+    // No movement and no shape change: nothing to do.
+    idle(&mut state, &first);
+    idle(&mut state, &second);
+    queue_cursor_redraw_for_test(&mut state, inside_first, inside_first, false);
+    assert!(!queued(&mut state, &first));
+    assert!(!queued(&mut state, &second));
 }

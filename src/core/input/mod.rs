@@ -32,6 +32,7 @@ use smithay::input::pointer::{CursorIcon, CursorImageStatus, PointerHandle, Rela
 use smithay::input::tablet::{self, TabletDescriptor, TabletSeatTrait};
 use smithay::input::touch::{DownEvent, UpEvent};
 use smithay::reexports::input as libinput;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Coordinate as _, Logical, Point, SERIAL_COUNTER, Serial};
 use smithay::wayland::seat::WaylandFocus as _;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
@@ -294,15 +295,18 @@ fn on_keyboard<B: InputBackend>(state: &mut State, event: &B::KeyboardKeyEvent) 
 }
 
 fn on_pointer_motion<B: InputBackend>(state: &mut State, event: &B::PointerMotionEvent) {
+    let delta = event.delta();
+    let delta_unaccel = event.delta_unaccel();
     let Some(pointer) = state.core.seat.get_pointer() else {
         return;
     };
-    let delta = event.delta();
-    let delta_unaccel = event.delta_unaccel();
-    let location = clamp_to_space(state, pointer.current_location() + delta);
+    let previous = pointer.current_location();
+    let location = clamp_to_space(state, previous + delta);
     let serial = SERIAL_COUNTER.next_serial();
     release_preferred_output(state, location);
 
+    // See the absolute handler: a shape change repaints the old position too.
+    let before = cursor_redraw_state(&state.core);
     let under = state.core.surface_under(location);
     pointer.motion(
         state,
@@ -327,9 +331,10 @@ fn on_pointer_motion<B: InputBackend>(state: &mut State, event: &B::PointerMotio
 
     crate::core::titlebar::input::motion(state);
 
-    // We draw the cursor ourselves, so a move repaints every output: the old
-    // position has to be erased and the new one drawn.
-    state.core.queue_redraw_all();
+    // We draw the cursor ourselves: the output the pointer left has to erase
+    // it and the one it entered has to draw it.
+    let cursor_changed = cursor_redraw_state(&state.core) != before;
+    queue_cursor_redraw(state, previous, location, cursor_changed);
 }
 
 /// Show the default arrow once the pointer is over no surface at all.
@@ -363,9 +368,14 @@ fn on_pointer_motion_absolute<B: InputBackend>(
         return;
     };
     trace!("pointer motion {position:?}");
+    let previous = pointer.current_location();
     let serial = SERIAL_COUNTER.next_serial();
     release_preferred_output(state, position);
 
+    // The cursor before the focus changes: when the shape (or its visibility)
+    // changes, the old position has to be repainted even on the same output,
+    // because the damage may be computed from identical elements.
+    let before = cursor_redraw_state(&state.core);
     let under = state.core.surface_under(position);
     pointer.motion(
         state,
@@ -379,7 +389,90 @@ fn on_pointer_motion_absolute<B: InputBackend>(
     pointer.frame(state);
     reset_cursor_off_surface(state, &pointer);
     crate::core::titlebar::input::motion(state);
-    state.core.queue_redraw_all();
+    let cursor_changed = cursor_redraw_state(&state.core) != before;
+    queue_cursor_redraw(state, previous, position, cursor_changed);
+}
+
+/// What the compositor draws for the pointer, as far as a redraw decision is
+/// concerned: named shapes compare by icon, client surfaces by identity.
+#[derive(Debug, Clone, PartialEq)]
+enum CursorRedrawState {
+    Hidden,
+    Named(CursorIcon),
+    Surface(WlSurface),
+}
+
+fn cursor_redraw_state(core: &crate::core::Core) -> CursorRedrawState {
+    return match &core.cursor_status {
+        CursorImageStatus::Hidden => CursorRedrawState::Hidden,
+        CursorImageStatus::Named(icon) => CursorRedrawState::Named(*icon),
+        CursorImageStatus::Surface(surface) => CursorRedrawState::Surface(surface.clone()),
+    };
+}
+
+/// Redraw only the outputs whose screen content changed because the pointer
+/// moved from `previous` to `location`.
+///
+/// The pointer is drawn by the compositor, so a move changes two rectangles:
+/// the cursor at the old position and at the new one. `shape_changed` covers a
+/// pointer entering or leaving a client, which changes the drawn cursor even
+/// when both positions are on the same output. Any client animation the motion
+/// triggers (hover effects, a title bar button lighting up) repaints its own
+/// output by itself, so the others can keep their last frame.
+///
+/// This is per *event*: the redraw is still paced by the frame clock, so the
+/// saving is the scene rebuild of the unaffected outputs, not the frame rate.
+fn queue_cursor_redraw(
+    state: &mut State,
+    previous: Point<f64, Logical>,
+    location: Point<f64, Logical>,
+    shape_changed: bool,
+) {
+    // A grab (move, resize, dnd) draws a dragged window between the two
+    // positions, and can move it across outputs, so everything repaints.
+    if state.core.seat.get_pointer().is_some_and(|pointer| {
+        return pointer.is_grabbed();
+    }) {
+        state.core.queue_redraw_all();
+        return;
+    }
+    queue_cursor_redraw_without_grabs(state, previous, location, shape_changed);
+}
+
+/// [`queue_cursor_redraw`] for callers that already handled grabs.
+fn queue_cursor_redraw_without_grabs(
+    state: &mut State,
+    previous: Point<f64, Logical>,
+    location: Point<f64, Logical>,
+    shape_changed: bool,
+) {
+    if previous == location && !shape_changed {
+        return;
+    }
+    let from = state.core.output_at(previous);
+    let to = state.core.output_at(location);
+    match (from, to) {
+        (None, None) => state.core.queue_redraw_all(),
+        (from, to) => {
+            for output in [to.as_ref(), from.as_ref()].into_iter().flatten() {
+                state.core.queue_redraw(output);
+            }
+        }
+    }
+}
+
+/// The targeted redraw decision of a pointer move, for tests.
+///
+/// A headless test has no pointer, so it cannot exercise the grab check of
+/// [`queue_cursor_redraw`]; the output routing is what needs coverage.
+#[cfg(test)]
+pub(crate) fn queue_cursor_redraw_for_test(
+    state: &mut State,
+    previous: Point<f64, Logical>,
+    location: Point<f64, Logical>,
+    shape_changed: bool,
+) {
+    queue_cursor_redraw_without_grabs(state, previous, location, shape_changed);
 }
 
 /// Drop `outputs.<name>.focus` once the pointer reaches another output.

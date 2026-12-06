@@ -68,9 +68,9 @@ pub struct DecorationInputs<'a> {
     pub xray: Option<&'a Rc<RefCell<XrayBuffer>>>,
     /// Blur pass pairs to run for this window.
     ///
-    /// Normally the configured value; a drag lowers it (see
-    /// [`super::blur_passes`]) because a moving window is redrawn from scratch
-    /// every frame and that is when the cost is least affordable.
+    /// Normally the configured value; an active drag or geometry animation
+    /// lowers it because a moving or resizing window is redrawn every frame,
+    /// when the cost is least affordable.
     pub blur_passes: u32,
 }
 

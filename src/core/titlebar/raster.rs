@@ -24,13 +24,17 @@ const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RASTER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Complete raster identity; screen position and window opacity are GPU state.
+///
+/// `title` and `style` are shared: the renderer builds a key for every window
+/// on every frame, and cloning a `String` plus the button list there would be
+/// the only heap allocation left in the common case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
     pub width: i32,
     pub height: i32,
     pub scale: i32,
-    pub title: String,
-    pub style: TitleBar,
+    pub title: Arc<str>,
+    pub style: Arc<TitleBar>,
     pub focused: bool,
     pub maximized: bool,
     pub can_maximize: bool,
@@ -898,7 +902,12 @@ impl Rasterizer {
                 .to_owned();
         });
         let mut fallback = key.clone();
-        fallback.style.font = family;
+        if family != key.style.font {
+            fallback.style = Arc::new(TitleBar {
+                font: family,
+                ..(*key.style).clone()
+            });
+        }
         return self.draw(&fallback, theme);
     }
 
@@ -1027,7 +1036,10 @@ impl Rasterizer {
             let mut text = self.ellipsized(&title_key, geometry.title.size.w, foreground);
             if text.is_empty() && !key.title.is_ascii() {
                 if let Some(family) = self.cjk_family() {
-                    title_key.style.font = family;
+                    title_key.style = Arc::new(TitleBar {
+                        font: family,
+                        ..(*key.style).clone()
+                    });
                     text = self.ellipsized(&title_key, geometry.title.size.w, foreground);
                 }
             }
@@ -1203,8 +1215,8 @@ mod tests {
             width: 180,
             height: 28,
             scale: 2,
-            title: String::new(),
-            style: TitleBar::default(),
+            title: Arc::from(""),
+            style: Arc::new(TitleBar::default()),
             focused: true,
             maximized: false,
             can_maximize: true,
@@ -1416,8 +1428,11 @@ mod tests {
         let mut theme = Theme::new("poly-nonexistent-test-theme".to_owned());
         let mut rasterizer = Rasterizer::default();
         let mut key = key();
-        key.title = "Qt title appears immediately".to_owned();
-        key.style.font = "A configured font not present in the fast fallback".to_owned();
+        key.title = Arc::from("Qt title appears immediately");
+        key.style = Arc::new(TitleBar {
+            font: "A configured font not present in the fast fallback".to_owned(),
+            ..TitleBar::default()
+        });
         let pixels = rasterizer.draw_initial(&key, &mut theme).unwrap();
         if rasterizer.options().fontdb.faces().next().is_some() {
             assert!(title_pixels(&key, &pixels) > 0);
@@ -1425,20 +1440,26 @@ mod tests {
         assert!(!rasterizer.system_fonts_loaded);
 
         let mut cjk_key = key.clone();
-        cjk_key.title = "第二窗口 标题".to_owned();
+        cjk_key.title = Arc::from("第二窗口 标题");
         let pixels = rasterizer.draw_initial(&cjk_key, &mut theme).unwrap();
         if rasterizer.cjk_fonts_loaded {
             assert!(title_pixels(&cjk_key, &pixels) > 0);
 
             let mut configured_font = cjk_key.clone();
-            configured_font.style.font = "DejaVu Sans".to_owned();
+            configured_font.style = Arc::new(TitleBar {
+                font: "DejaVu Sans".to_owned(),
+                ..(*cjk_key.style).clone()
+            });
             let configured_pixels = rasterizer.draw(&configured_font, &mut theme).unwrap();
             assert_eq!(configured_pixels, pixels);
         }
 
         rasterizer.load_system_fonts();
         let mut system_font_key = key.clone();
-        system_font_key.style.font = "sans-serif".to_owned();
+        system_font_key.style = Arc::new(TitleBar {
+            font: "sans-serif".to_owned(),
+            ..(*key.style).clone()
+        });
         let pixels = rasterizer.draw(&system_font_key, &mut theme).unwrap();
         if rasterizer.options().fontdb.faces().next().is_some() {
             assert!(title_pixels(&system_font_key, &pixels) > 0);
@@ -1494,5 +1515,54 @@ mod tests {
         assert!(cache.pending.is_empty());
         assert!(cache.buffer(1, key).is_some());
         assert_eq!(take_request(&receiver).slot.0, 1);
+    }
+
+    #[test]
+    fn capped_titles_keep_the_first_512_characters() {
+        let short: Arc<str> = Arc::from("kitty");
+        let capped = crate::core::render::capped_title(&short);
+        assert!(Arc::ptr_eq(&short, &capped));
+        assert_eq!(&*capped, "kitty");
+
+        // Multi-byte characters count as characters, not bytes, exactly like
+        // the `.chars().take(512)` this replaced.
+        let long: Arc<str> = Arc::from("é".repeat(600));
+        let capped = crate::core::render::capped_title(&long);
+        assert_eq!(capped.chars().count(), 512);
+        assert_eq!(&*capped, &"é".repeat(512));
+
+        let ascii: Arc<str> = Arc::from("x".repeat(513));
+        assert_eq!(
+            &*crate::core::render::capped_title(&ascii),
+            &"x".repeat(512)
+        );
+    }
+
+    #[test]
+    fn title_bar_identity_is_compared_by_content() {
+        let title: Arc<str> = Arc::from("kitty");
+        let style = Arc::new(TitleBar::default());
+        let one = crate::core::render::TitleBarKey {
+            title: Arc::clone(&title),
+            style: Arc::clone(&style),
+        };
+        let same = crate::core::render::TitleBarKey {
+            title: Arc::clone(&title),
+            style: Arc::clone(&style),
+        };
+        assert_eq!(one, same);
+        let other_title = crate::core::render::TitleBarKey {
+            title: Arc::from("kitty"),
+            style: Arc::clone(&style),
+        };
+        assert_ne!(one, other_title);
+        let other_style = crate::core::render::TitleBarKey {
+            title: Arc::clone(&title),
+            style: Arc::new(TitleBar {
+                height: 40,
+                ..TitleBar::default()
+            }),
+        };
+        assert_ne!(one, other_style);
     }
 }
