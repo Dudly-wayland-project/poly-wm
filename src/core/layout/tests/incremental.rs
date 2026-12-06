@@ -702,3 +702,31 @@ fn remembered_placements_are_reused_only_for_the_same_instant() {
         "a sync without a remembered list must not pretend it had one"
     );
 }
+
+#[test]
+fn hit_testing_skips_windows_whose_extent_misses_the_point() {
+    use crate::core::titlebar::input::window_at;
+
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let now = Instant::now();
+    super::super::space::remember_placements(&mut state, now);
+    super::super::space::sync_space_at(&mut state, now);
+
+    let id = ids[0];
+    let window = state.core.layout.windows[&id].window.clone();
+    let origin = state.core.space.element_location(&window).unwrap();
+    let rect = state.core.layout.windows[&id].rect_at(now);
+    let bounds = state.core.layout.bounds_of(id).expect("a mapped window");
+
+    // The recorded box always covers where Space put the window, which is what
+    // the prefilter relies on.
+    assert!(bounds.contains(origin));
+    assert!(bounds.size.w > 0 && bounds.size.h > 0);
+
+    // The prefilter keys on the window, not on test buffers: a point far
+    // outside every recorded box is skipped instead of walking the tree.
+    let far = (rect.loc + Point::from((-5000, -5000))).to_f64();
+    assert!(!bounds.to_f64().contains(far));
+    assert!(window_at(&state.core, far).is_none());
+}

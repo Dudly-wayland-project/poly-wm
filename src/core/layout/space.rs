@@ -7,6 +7,13 @@
 
 use super::*;
 
+/// How far outside a window's surface tree the hit-testing bounds reach.
+///
+/// Client-side shadows and later geometry changes stay well inside this, so the
+/// box never rejects a window that Space would have hit; it only has to exclude
+/// the empty desktop around it.
+const BOUNDS_SLACK: i32 = 128;
+
 #[derive(Clone, Copy)]
 struct Neighbours {
     below: Option<u64>,
@@ -168,7 +175,42 @@ fn relocate_if_needed(state: &mut State, id: u64, location: Point<i32, Logical>)
     let window = &state.core.layout.windows[&id].window;
     state.core.space.relocate_element(window, location);
     state.core.layout.space_locations.insert(id, location);
+    remember_bounds(state, id, location);
     return 1;
+}
+
+/// Record where Space keeps `id`, for hit testing.
+///
+/// `location` is the Space location of the window's content; the box covers the
+/// whole surface tree (client-side shadows included), because that is what
+/// `Window::surface_under` traverses. It is only a prefilter: a caller that
+/// needs a hit still asks the surface tree.
+pub(super) fn remember_bounds(state: &mut State, id: u64, location: Point<i32, Logical>) {
+    let Some(managed) = state.core.layout.windows.get(&id) else {
+        return;
+    };
+    let surface_origin = location - managed.window.geometry().loc;
+    // A window before its first buffer has no committed geometry yet; the
+    // layout rectangle is known even then.
+    let size = match managed.window.geometry().size {
+        size if size.w > 0 && size.h > 0 => size,
+        _ => managed.target_rect.size,
+    };
+    // The recorded box is a prefilter, never a hit test: keep it generous so a
+    // client that changes its geometry or shadow insets after the last sync is
+    // still tested.
+    let padding = BOUNDS_SLACK;
+    let mut bounds = Rectangle::new(
+        surface_origin - Point::from((padding, padding)),
+        (size.w + 2 * padding, size.h + 2 * padding).into(),
+    );
+    if let Some(root) = managed.window.wl_surface() {
+        let tree = smithay::desktop::utils::bbox_from_surface_tree(&root, surface_origin);
+        if tree.size.w > 0 && tree.size.h > 0 {
+            bounds = bounds.merge(tree);
+        }
+    }
+    state.core.layout.space_bounds.insert(id, bounds);
 }
 
 /// Return the number of native mapping, movement and stacking operations.
@@ -180,6 +222,15 @@ pub(super) fn sync_space_at(state: &mut State, now: Instant) -> usize {
 
 fn sync_space_inner(state: &mut State, now: Instant) -> usize {
     let desired = placements(state, now);
+    // Every placement was just resolved against the current time, so the
+    // bounding boxes are exact for this frame; refresh the moved one
+    // (relocations do it too; this covers windows that only gained a size).
+    for (id, target) in &desired {
+        // `desired` already holds the Space location (the content origin).
+        if state.core.layout.space_locations.get(id) != Some(target) {
+            remember_bounds(state, *id, *target);
+        }
+    }
     let known = desired
         .iter()
         .map(|(id, _)| return *id)
@@ -223,6 +274,11 @@ fn sync_space_inner(state: &mut State, now: Instant) -> usize {
             .layout
             .space_locations
             .retain(|id, _| return known.contains(id));
+        state
+            .core
+            .layout
+            .space_bounds
+            .retain(|id, _| return known.contains(id));
         state.core.layout.dirty_space = false;
         return changes;
     }
@@ -258,6 +314,7 @@ fn sync_space_inner(state: &mut State, now: Instant) -> usize {
                 .map_element(window.clone(), location, false);
             changes += 1;
             state.core.layout.space_locations.insert(id, location);
+            remember_bounds(state, id, location);
             if let Some(top) = top {
                 links
                     .get_mut(&top)
@@ -335,6 +392,11 @@ fn sync_space_inner(state: &mut State, now: Instant) -> usize {
         .core
         .layout
         .space_locations
+        .retain(|id, _| return known.contains(id));
+    state
+        .core
+        .layout
+        .space_bounds
         .retain(|id, _| return known.contains(id));
     state.core.layout.dirty_space = false;
     return changes;

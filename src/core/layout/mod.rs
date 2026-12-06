@@ -710,6 +710,15 @@ pub struct LayoutManager {
     /// Last locations written to Space; membership and order remain owned by
     /// Space itself. Direct initial mapping updates this cache too.
     space_locations: HashMap<u64, Point<i32, Logical>>,
+    /// Bounding box of every mapped window in Space, in compositor
+    /// coordinates.
+    ///
+    /// Hit testing walks this instead of every mapped surface: a click in empty
+    /// space on a busy desktop otherwise pays a texture-tree traversal per
+    /// window. Refreshed for every window a Space sync moved (or mapped), which
+    /// covers the animated positions; `None` while any window has not been
+    /// recorded yet, so the first frame after a change falls back to Space.
+    space_bounds: HashMap<u64, Rectangle<i32, Logical>>,
     /// Per-output placements the last sync used, so a Space sync that follows
     /// a relayout or tick can reuse them instead of recomputing
     /// `windows_on_output` for every output.
@@ -755,6 +764,7 @@ impl LayoutManager {
             animations_running: false,
             dirty_space: false,
             space_locations: HashMap::new(),
+            space_bounds: HashMap::new(),
             placement_cache: HashMap::new(),
             layout_focus: None,
             warned: HashSet::new(),
@@ -818,6 +828,11 @@ impl LayoutManager {
     /// The ids of every managed window, for pruning per-window caches.
     pub fn window_ids(&self) -> HashSet<u64> {
         return self.windows.keys().copied().collect();
+    }
+
+    /// The recorded bounding box of `id`, in compositor coordinates.
+    pub fn bounds_of(&self, id: u64) -> Option<Rectangle<i32, Logical>> {
+        return self.space_bounds.get(&id).copied();
     }
 
     /// The managed window whose root surface is `root`.
@@ -1581,6 +1596,7 @@ impl LayoutManager {
             .layout
             .space_locations
             .insert(id, content_location);
+        space::remember_bounds(state, id, content_location);
         debug!(
             "mapped window {id} ({:?}) on {:?} at {rect:?} floating={floating} focus={focus_on_map}",
             app_id.unwrap_or(""),

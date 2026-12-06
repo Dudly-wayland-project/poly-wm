@@ -463,6 +463,18 @@ fn queue_cursor_redraw_without_grabs(
     }
 }
 
+/// Queue a redraw of the output that owns `output`, or of every output when
+/// the position is not on any of them.
+///
+/// Touch and tablet input affects only the output it happens on; on a
+/// multi-monitor setup the other outputs keep their last frame.
+fn queue_redraw_at(state: &mut State, output: Option<smithay::output::Output>) {
+    match output {
+        Some(output) => state.core.queue_redraw(&output),
+        None => state.core.queue_redraw_all(),
+    }
+}
+
 /// The targeted redraw decision of a pointer move, for tests.
 ///
 /// A headless test has no pointer, so it cannot exercise the grab check of
@@ -656,6 +668,7 @@ fn on_touch_down<B: InputBackend>(state: &mut State, event: &B::TouchDownEvent) 
     focus_under_location(state, location, serial);
 
     let under = state.core.surface_under(location);
+    queue_redraw_at(state, output_at_location(state, location));
     touch.down(
         state,
         under,
@@ -677,6 +690,7 @@ fn on_touch_motion<B: InputBackend>(state: &mut State, event: &B::TouchMotionEve
     };
 
     let under = state.core.surface_under(location);
+    queue_redraw_at(state, output_at_location(state, location));
     touch.motion(
         state,
         under,
@@ -754,7 +768,7 @@ fn update_tablet_tool<B: InputBackend>(
     if send_frame {
         tool.frame(state, time);
     }
-    state.core.queue_redraw_all();
+    queue_redraw_at(state, output_at_location(state, location));
 }
 
 fn on_tablet_tool_tip<B: InputBackend>(state: &mut State, event: &B::TabletToolTipEvent) {
@@ -776,8 +790,14 @@ fn on_tablet_tool_tip<B: InputBackend>(state: &mut State, event: &B::TabletToolT
         TabletToolTipState::Down => tool.down(state, &tablet::tool::DownEvent { serial, time }),
         TabletToolTipState::Up => tool.up(state, &tablet::tool::UpEvent { serial, time }),
     }
+    // A tip can end the stroke that was drawn under the tool, so whatever
+    // output it happened on has to be refreshed; the tool does not move, so
+    // this is cheap.
     tool.frame(state, time);
-    state.core.queue_redraw_all();
+    queue_redraw_at(
+        state,
+        output_at_location(state, state.core.pointer_location()),
+    );
 }
 
 fn on_tablet_tool_proximity<B: InputBackend>(
@@ -853,7 +873,22 @@ fn on_tablet_tool_button<B: InputBackend>(state: &mut State, event: &B::TabletTo
         },
     );
     tool.frame(state, time);
-    state.core.queue_redraw_all();
+    queue_redraw_at(
+        state,
+        output_at_location(state, state.core.pointer_location()),
+    );
+}
+
+/// The output (if any) under `location`.
+///
+/// Tip and button events carry no position; the seat's pointer stays at the
+/// tool's location while it is in proximity, and that is the output the
+/// event belongs to.
+fn output_at_location(
+    state: &State,
+    location: Point<f64, Logical>,
+) -> Option<smithay::output::Output> {
+    return state.core.output_at(location);
 }
 
 /// Map a pointer button to the binding trigger it activates.

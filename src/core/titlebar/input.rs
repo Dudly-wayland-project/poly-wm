@@ -35,6 +35,12 @@ pub enum Target {
 pub fn window_at(core: &Core, location: Point<f64, Logical>) -> Option<WindowHit> {
     let now = Instant::now();
     for window in core.space.elements().rev() {
+        // Empty desktop is the common case, and a surface tree traversal per
+        // window is the expensive part of a pointer event. The layout records
+        // each mapped window's bounds for exactly this test.
+        if !bounds_contain(core, window, location) {
+            continue;
+        }
         let Some(content_origin) = core.space.element_location(window) else {
             continue;
         };
@@ -115,6 +121,51 @@ pub fn window_at(core: &Core, location: Point<f64, Logical>) -> Option<WindowHit
         }
     }
     return None;
+}
+
+/// The rectangle `window` occupies in Space, whichever of the two sources is
+/// larger: where Space puts it (the layout's copy is only a cached hint), or
+/// the layout's recorded hit-testing box.
+///
+/// Zero-sized or missing values contribute nothing, so a window that has not
+/// been mapped yet is never rejected.
+fn window_extent(core: &Core, window: &Window) -> Option<Rectangle<i32, Logical>> {
+    let mut extent: Option<Rectangle<i32, Logical>> = None;
+    let mut merge = |rect: Rectangle<i32, Logical>| {
+        if rect.size.w <= 0 || rect.size.h <= 0 {
+            return;
+        }
+        extent = Some(match extent {
+            Some(current) => current.merge(rect),
+            None => rect,
+        });
+    };
+    if let Some(origin) = core.space.element_location(window) {
+        merge(Rectangle::new(
+            origin - window.geometry().loc,
+            window.geometry().size,
+        ));
+    }
+    if let Some(managed) = core.layout.by_window(window) {
+        if let Some(bounds) = core.layout.bounds_of(managed.id) {
+            merge(bounds);
+        }
+    }
+    return extent;
+}
+
+/// Whether `location` can be inside `window` at all.
+///
+/// Empty desktop on a busy workspace otherwise pays a surface tree traversal
+/// per window for every pointer event. This only skips a window whose two
+/// independent extents both miss `location`; the surface tree still decides a
+/// hit, so a stale extent can never steal input, only fall back to the slow
+/// path when it is the only one that covers the point.
+fn bounds_contain(core: &Core, window: &Window, location: Point<f64, Logical>) -> bool {
+    return match window_extent(core, window) {
+        Some(extent) => extent.to_f64().contains(location),
+        None => true,
+    };
 }
 
 /// Frames may only receive input below Overlay/Top layers and outside grabs.
