@@ -706,6 +706,17 @@ pub struct LayoutManager {
     /// state: a tick usually lands slightly *after* the duration, so without
     /// this the window could stay frozen one frame short of 100% alpha/scale.
     animations_running: bool,
+    /// The outputs with something animating right now.
+    ///
+    /// The frame loop is driven per output: an animation on one monitor must
+    /// not keep another one redrawing at its refresh rate (a 1080p panel pays
+    /// for every extra frame). Shared with the renderer and the backend, which
+    /// only read it.
+    ///
+    /// `Output` is only compared for equality here; it is never used to address
+    /// the map, so its interior mutability cannot break the hashing.
+    #[allow(clippy::mutable_key_type)]
+    animating_outputs: std::sync::RwLock<HashSet<smithay::output::Output>>,
     dirty_space: bool,
     /// Last locations written to Space; membership and order remain owned by
     /// Space itself. Direct initial mapping updates this cache too.
@@ -762,6 +773,7 @@ impl LayoutManager {
             released: Vec::new(),
             animation_timer: None,
             animations_running: false,
+            animating_outputs: std::sync::RwLock::new(HashSet::new()),
             dirty_space: false,
             space_locations: HashMap::new(),
             space_bounds: HashMap::new(),
@@ -3287,8 +3299,33 @@ impl LayoutManager {
         let animating_now = animating || switching || toasts_sliding;
         let was_animating =
             std::mem::replace(&mut state.core.layout.animations_running, animating_now);
-        if animating_now && !was_animating {
-            state.core.metrics.animation_epoch = state.core.metrics.animation_epoch.wrapping_add(1);
+
+        // One output can be animating while another is idle, so the frame loop
+        // and the cheap-motion budgets are per output. A sliding Toast slides
+        // over every output.
+        #[allow(clippy::mutable_key_type)]
+        let mut animating_outputs = HashSet::new();
+        let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
+        for output in outputs {
+            if toasts_sliding || state.core.layout.output_animating(&output, now) {
+                animating_outputs.insert(output);
+            }
+        }
+        {
+            let mut previous = state
+                .core
+                .layout
+                .animating_outputs
+                .write()
+                .unwrap_or_else(|err| return err.into_inner());
+            // A new epoch starts when a previously idle frame becomes animating,
+            // so idle gaps between separate animations are never counted as
+            // missed frames.
+            if !animating_outputs.is_empty() && previous.is_empty() && !was_animating {
+                state.core.metrics.animation_epoch =
+                    state.core.metrics.animation_epoch.wrapping_add(1);
+            }
+            *previous = animating_outputs;
         }
         if animating_now || was_animating || state.core.layout.dirty_space {
             remember_placements(state, now);
@@ -3353,6 +3390,46 @@ impl LayoutManager {
     /// animation locked to the refresh rate instead of a wall-clock timer.
     pub fn animations_running(&self) -> bool {
         return self.animations_running;
+    }
+
+    /// Whether something on `output` is animating, so the backend keeps its
+    /// frames coming.
+    pub fn output_animating_now(&self, output: &smithay::output::Output) -> bool {
+        return self
+            .animating_outputs
+            .read()
+            .unwrap_or_else(|err| return err.into_inner())
+            .contains(output);
+    }
+
+    /// Whether any window or workspace transition on `output` is animating
+    /// right now.
+    pub fn output_animating(&self, output: &smithay::output::Output, now: Instant) -> bool {
+        let Some(layout) = self.outputs.get(output) else {
+            return false;
+        };
+        if layout.is_switching(now) {
+            return true;
+        }
+        if self
+            .closing
+            .iter()
+            .any(|closing| return &closing.output == output)
+        {
+            return true;
+        }
+        return layout.workspaces.iter().any(|workspace| {
+            return workspace
+                .tiled
+                .iter()
+                .chain(workspace.floating.iter())
+                .any(|id| {
+                    return self
+                        .windows
+                        .get(id)
+                        .is_some_and(|window| return window.is_animating(now));
+                });
+        });
     }
 
     /// The visible rectangle of a managed window, for hits and grabs.

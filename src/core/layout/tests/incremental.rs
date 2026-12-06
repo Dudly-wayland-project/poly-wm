@@ -730,3 +730,46 @@ fn hit_testing_skips_windows_whose_extent_misses_the_point() {
     assert!(!bounds.to_f64().contains(far));
     assert!(window_at(&state.core, far).is_none());
 }
+
+#[test]
+fn animation_drives_only_the_output_that_animates() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let first = state.core.space.outputs().next().unwrap().clone();
+    let second = second_output(&mut state);
+
+    // Nothing animating: neither output asks for a continuation frame.
+    assert!(!state.core.layout.output_animating_now(&first));
+    assert!(!state.core.layout.output_animating_now(&second));
+
+    // A geometry animation on the first output's window, starting now.
+    let now = Instant::now();
+    let from = state.core.layout.windows[&ids[0]].rect_at(now);
+    state
+        .core
+        .layout
+        .windows
+        .get_mut(&ids[0])
+        .unwrap()
+        .animation = Some(Animation {
+        from,
+        to: Rectangle::new(from.loc + Point::from((100, 0)), from.size),
+        started: now,
+        movement: Some(poly_config::AnimationSpec {
+            duration: Duration::from_millis(200),
+            curve: poly_config::AnimationCurve::Linear,
+        }),
+        resize: None,
+    });
+    #[allow(clippy::mutable_key_type)]
+    let mut animating = std::collections::HashSet::new();
+    animating.insert(first.clone());
+    *state
+        .core
+        .layout
+        .animating_outputs
+        .write()
+        .unwrap_or_else(|err| return err.into_inner()) = animating;
+    assert!(state.core.layout.output_animating_now(&first));
+    assert!(!state.core.layout.output_animating_now(&second));
+}

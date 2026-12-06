@@ -202,6 +202,9 @@ where
     };
     let scale = output.current_scale().fractional_scale();
     let time = core.start_time.elapsed().as_secs_f32();
+    // Cheap-form decisions (blur passes, shadow softness) belong to this
+    // output: an animation on another monitor must not degrade it.
+    let output_motion = core.layout.output_animating_now(output);
 
     let view = core.layout.view(output, output_geometry, now);
 
@@ -275,6 +278,7 @@ where
         scale,
         time,
         xray.as_ref(),
+        output_motion,
     );
     push_toasts(&mut elements, core, renderer, output, scale);
     // From here the draws can take `&mut Core`: the group by the same rules as
@@ -308,6 +312,7 @@ where
             scale,
             time,
             xray.as_ref(),
+            output_motion,
         );
     }
 
@@ -335,6 +340,7 @@ where
             time,
             false,
             xray.as_ref(),
+            output_motion,
         );
         // No solid backdrop is pushed below a fullscreen window. Its content has
         // to be hidden while the client has not painted yet, and that used to be
@@ -357,6 +363,7 @@ where
             scale,
             time,
             xray.as_ref(),
+            output_motion,
         );
     }
     push_closing(
@@ -380,6 +387,7 @@ where
             time,
             false,
             xray.as_ref(),
+            output_motion,
         );
     }
     for managed in dragging.iter_mut().rev() {
@@ -393,6 +401,7 @@ where
             time,
             false,
             xray.as_ref(),
+            output_motion,
         );
     }
     // Niri-style drop indicator: the slot the dragged tiled window will land
@@ -419,6 +428,7 @@ where
             time,
             false,
             xray.as_ref(),
+            output_motion,
         );
     }
     // The background group: the wallpaper layers. It is built separately because the xray capture element *owns* it
@@ -435,6 +445,7 @@ where
         scale,
         time,
         xray.as_ref(),
+        output_motion,
     );
 
     // Only pay for the capture element when a blur element actually samples the
@@ -928,6 +939,7 @@ fn push_window<R>(
     time: f32,
     snapshot: bool,
     xray: Option<&Rc<RefCell<XrayBuffer>>>,
+    output_motion: bool,
 ) where
     R: PolyRenderer,
     R::TextureId: Clone + Send + 'static,
@@ -1012,8 +1024,8 @@ fn push_window<R>(
         clip: Some(card_rect),
         blur_region: blur_region.as_deref(),
         xray,
-        blur_passes: blur_budget(core),
-        motion: motion_budget(core),
+        blur_passes: blur_budget(core, output_motion),
+        motion: motion_budget(core, output_motion),
     };
     let decorations = core.decorations.prepare(&inputs, &core.shaders);
 
@@ -1356,6 +1368,7 @@ fn push_layers<R>(
     scale: f64,
     time: f32,
     xray: Option<&Rc<RefCell<XrayBuffer>>>,
+    output_motion: bool,
 ) where
     R: PolyRenderer,
     R::TextureId: Clone + Send + 'static,
@@ -1401,7 +1414,14 @@ fn push_layers<R>(
             // already contains them, so their own blur would blur itself.
             let wallpaper = matches!(layer, Layer::Bottom | Layer::Background);
             if !(wallpaper && xray.is_some()) {
-                if let Some(blur) = layer_blur(core, surface.wl_surface(), geometry, scale, time) {
+                if let Some(blur) = layer_blur(
+                    core,
+                    surface.wl_surface(),
+                    geometry,
+                    scale,
+                    time,
+                    output_motion,
+                ) {
                     let blur = match xray {
                         Some(buffer) => blur.with_xray(buffer.clone()),
                         None => blur,
@@ -1435,18 +1455,22 @@ fn push_layers<R>(
 ///
 /// This is the *ceiling*: a window whose own rules ask for fewer passes keeps its
 /// lower value (see `decorations::degrade_passes`).
-fn blur_budget(core: &Core) -> u32 {
+fn blur_budget(core: &Core, motion: bool) -> u32 {
     return blur_pass_budget_for_state(
         core.interactive_drag(),
-        core.layout.animations_running(),
+        motion,
         core.config.general.blur.passes,
     );
 }
 
 /// Whether decorations should be drawn in their cheap form: a window is being
-/// dragged or resized, or a geometry animation is moving one every frame.
-fn motion_budget(core: &Core) -> bool {
-    return core.interactive_drag() || core.layout.animations_running();
+/// dragged or resized, or a geometry animation on this output is moving one
+/// every frame.
+///
+/// The decision is per output: an animation on another monitor must not lower
+/// the quality of a window that is standing still here.
+fn motion_budget(core: &Core, output_motion: bool) -> bool {
+    return core.interactive_drag() || output_motion;
 }
 
 fn blur_pass_budget_for_state(
@@ -1466,6 +1490,7 @@ fn layer_blur(
     rect: Rectangle<i32, Logical>,
     scale: f64,
     time: f32,
+    output_motion: bool,
 ) -> Option<BlurElement> {
     let config = &core.config.general.blur;
     if !config.enable || !config.layer_surfaces || !config.accept_client_regions {
@@ -1480,7 +1505,10 @@ fn layer_blur(
         return state.current_commit();
     })
     .unwrap_or_default();
-    let passes = crate::core::render::decorations::degrade_passes(blur_budget(core), config.passes);
+    let passes = crate::core::render::decorations::degrade_passes(
+        blur_budget(core, output_motion),
+        config.passes,
+    );
     return Some(BlurElement::new(
         // The surface's own render element already owns the plain wayland id.
         // A blur element is a framebuffer effect, and two elements sharing one
@@ -1889,6 +1917,8 @@ pub fn snapshot_window(
         true,
         // A close snapshot has no shared backdrop to sample either.
         None,
+        // A snapshot is baked once; motion only affects its live window.
+        false,
     );
     let window_elements = elements
         .iter()

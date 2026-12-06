@@ -1166,11 +1166,13 @@ impl Udev {
             core.queue_redraw(&output);
             return;
         }
-        // An ongoing animation needs the next frame now that this one is on
-        // screen. Driving it from the VBlank (instead of an independent
-        // wall-clock timer) locks animation frames to the refresh rate, like
-        // niri's `unfinished_animations_remain`.
-        if core.layout.animations_running() {
+        // An ongoing animation on *this* output needs the next frame now that
+        // this one is on screen. Driving it from the VBlank (instead of an
+        // independent wall-clock timer) locks animation frames to the refresh
+        // rate, like niri's `unfinished_animations_remain`; and checking the
+        // output instead of the whole compositor keeps a second monitor from
+        // redrawing at full rate for an animation it does not show.
+        if core.layout.output_animating_now(&output) {
             core.queue_redraw(&output);
         }
     }
@@ -1236,7 +1238,7 @@ impl Udev {
                 // The estimated VBlank is a frame boundary too: an ongoing
                 // animation continues from it, exactly like after a real
                 // VBlank in `frame_finish`.
-                if core.layout.animations_running() {
+                if core.layout.output_animating_now(output) {
                     core.queue_redraw(output);
                 }
             }
