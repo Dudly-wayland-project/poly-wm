@@ -4007,9 +4007,20 @@ impl LayoutManager {
             }
         }
         // Throttled frames still have to repaint: the anchored rectangle may
-        // have moved even though no new configure went out.
+        // have moved even though no new configure went out. Only the resized
+        // window's output changes, so the other outputs keep their frame; the
+        // full pass is for a window that is not placed on any output yet.
         state.core.layout.dirty_space = true;
-        state.core.queue_redraw_all();
+        match state
+            .core
+            .layout
+            .windows
+            .get(&id)
+            .and_then(|managed| return managed.output.clone())
+        {
+            Some(output) => state.core.queue_redraw(&output),
+            None => state.core.queue_redraw_all(),
+        }
         if finished
             && state
                 .core

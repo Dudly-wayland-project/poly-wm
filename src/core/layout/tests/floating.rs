@@ -381,6 +381,53 @@ fn resize_survives_script_reflow_and_retiles_after_a_category_switch() {
 }
 
 #[test]
+fn throttled_resize_repaints_only_the_window_output() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let first = select(&mut state, FREE, "free");
+    let second = second_output(&mut state);
+    let window = state.core.layout.windows[&ids[0]].window.clone();
+    let original = area(101, 111, 333, 222);
+    LayoutManager::move_floating(&mut state, &window, original);
+    assert!(LayoutManager::begin_resize(
+        &mut state,
+        &window,
+        original,
+        ResizeAnchor {
+            fixed_right: false,
+            fixed_bottom: false
+        }
+    ));
+
+    fn idle(state: &mut State, output: &smithay::output::Output) {
+        state.core.output_state(output).redraw_state = Default::default();
+    }
+
+    fn queued(state: &mut State, output: &smithay::output::Output) -> bool {
+        return state.core.output_state(output).redraw_state.is_queued();
+    }
+
+    // The first configure forces a redraw; drop it so the next frame is the
+    // one under test.
+    idle(&mut state, &first);
+    idle(&mut state, &second);
+
+    // The client has not committed the new size yet, so the throttle sends no
+    // configure, but the anchored rectangle moves: the window's output still
+    // has to repaint.
+    LayoutManager::resize_floating(&mut state, &window, area(101, 111, 444, 333));
+    assert!(queued(&mut state, &first));
+    assert!(!queued(&mut state, &second));
+
+    // The commit that acknowledges the size also only touches the window's
+    // output.
+    idle(&mut state, &first);
+    LayoutManager::on_window_commit(&mut state, &window);
+    assert!(queued(&mut state, &first));
+    assert!(!queued(&mut state, &second));
+}
+
+#[test]
 fn cross_output_free_drag_adopts_target_policy_only_when_released() {
     let (_event_loop, mut display, mut state) = headless();
     let (_peers, ids) = map_windows(&mut display, &mut state, 1);
