@@ -202,8 +202,10 @@ impl Drop for Udev {
 enum RenderOutcome {
     /// A frame was queued to KMS.
     Submitted,
-    /// Nothing changed, no frame was queued.
-    NoDamage,
+    /// The primary plane had nothing to draw, but the cursor plane may have
+    /// moved. `skip` means the caller asked to drop cursor-only updates
+    /// (`SKIP_CURSOR_ONLY_UPDATES`, set under VRR).
+    CursorOnly { skip: bool },
     /// Rendering or queueing failed.
     Failed,
 }
@@ -933,7 +935,8 @@ impl Udev {
             //
             // Only with a cursor plane: without one the pointer is part of the
             // composited frame, so skipping the frame would simply freeze it.
-            if output_device.vrr && cursor_plane_possible {
+            let skip_cursor_only = output_device.vrr && cursor_plane_possible;
+            if skip_cursor_only {
                 frame_flags.insert(FrameFlags::SKIP_CURSOR_ONLY_UPDATES);
             }
             // Whether this attempt has nothing to show but the pointer's new
@@ -974,7 +977,13 @@ impl Udev {
                     }
 
                     if result.is_empty {
-                        RenderOutcome::NoDamage
+                        // The primary plane has nothing to show, but `render_frame`
+                        // still may have moved the cursor plane. Hand the frame back
+                        // through `queue_frame` so that position is committed, unless
+                        // the caller asked to skip cursor-only updates (VRR).
+                        RenderOutcome::CursorOnly {
+                            skip: only_moved && skip_cursor_only,
+                        }
                     } else {
                         let feedback =
                             render::take_presentation_feedbacks(core, output, &result.states);
@@ -1043,24 +1052,70 @@ impl Udev {
                 }
                 return RenderResult::Submitted;
             }
-            // A move-only frame is exactly the case the cursor plane is for:
-            // there is nothing to composite, so do not queue an estimated
-            // VBlank either. The new plane position is already in `next_frame`;
-            // the next `render_frame` (a client commit, an animation, or this
-            // output's estimated timer) commits it, and returning `NoDamage`
-            // keeps VRR from refreshing the panel for pointer movement alone.
-            RenderOutcome::NoDamage if only_moved => {
-                return RenderResult::NoDamage;
+            RenderOutcome::CursorOnly { skip } if !skip => {
+                // The frame only moves the cursor plane. Committing it is what
+                // makes the pointer follow without recompositing; a client
+                // that asked for a frame callback still gets one, because the
+                // cursor plane update is presented by KMS just like a full
+                // frame.
+                let feedback = output_device.drm_output.queue_frame(None);
+                match feedback {
+                    Ok(()) => {
+                        // `queue_frame` returns `EmptyFrame` when the frame had
+                        // no changes at all (a sprite change the element did not
+                        // pick up, say): there is nothing to wait for, so fall
+                        // through to the estimated-VBlank path below.
+                        let sample = crate::core::metrics::presentation::FrameSample {
+                            target: core.monotonic_now(),
+                            interval: output
+                                .current_mode()
+                                .filter(|mode| return mode.refresh > 0)
+                                .map(|mode| {
+                                    return Duration::from_secs_f64(
+                                        1_000.0 / f64::from(mode.refresh),
+                                    );
+                                }),
+                            vrr: output_device.vrr,
+                            animation: core
+                                .layout
+                                .animations_running()
+                                .then_some(core.metrics.animation_epoch),
+                        };
+                        core.metrics.output(output).presentation.submitted(sample);
+                        let previous = mem::replace(
+                            &mut core.output_state(output).redraw_state,
+                            RedrawState::WaitingForVBlank {
+                                redraw_needed: false,
+                            },
+                        );
+                        if let RedrawState::WaitingForEstimatedVBlankAndQueued(token) = previous {
+                            self.handle.remove(token);
+                        }
+                        return RenderResult::Submitted;
+                    }
+                    Err(smithay::backend::drm::compositor::FrameError::EmptyFrame) => (),
+                    Err(err) => {
+                        warn!(
+                            "error queueing a cursor frame on {}: {err:?}",
+                            output.name()
+                        );
+                        return RenderResult::Skipped;
+                    }
+                }
             }
-            RenderOutcome::NoDamage | RenderOutcome::Failed => {
-                let frame_duration = frame_duration(output);
-                self.queue_estimated_vblank_timer(core, output, frame_duration);
-                return match outcome {
-                    RenderOutcome::NoDamage => RenderResult::NoDamage,
-                    _ => RenderResult::Skipped,
-                };
-            }
+            RenderOutcome::CursorOnly { .. } | RenderOutcome::Failed => (),
         }
+
+        // Nothing was submitted, so the pointer move (if any) has to wait for
+        // the next frame. Queue an estimated-VBlank timer so the redraw is
+        // retried instead of being dropped; a move-only frame under VRR is
+        // exempt (the cursor plane will show it on the next commit).
+        if matches!(outcome, RenderOutcome::CursorOnly { skip: true }) && only_moved {
+            return RenderResult::NoDamage;
+        }
+        let frame_duration = frame_duration(output);
+        self.queue_estimated_vblank_timer(core, output, frame_duration);
+        return RenderResult::Skipped;
     }
 
     /// The VBlank of a queued frame: send feedback and callbacks.

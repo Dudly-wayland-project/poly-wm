@@ -2360,6 +2360,9 @@ pub fn cursor_capture_hotspot(core: &Core, integer: i32) -> Point<i32, Buffer> {
 }
 
 #[cfg(test)]
+mod cursor_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use smithay::utils::Size;
