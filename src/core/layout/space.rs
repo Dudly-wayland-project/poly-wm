@@ -45,14 +45,17 @@ pub(super) struct PlacementCache {
     /// The scene time the list was projected at.
     pub(super) now: Instant,
     /// Managed windows in draw order, as produced by `windows_on_output`.
-    placed: Vec<PlacedSnapshot>,
+    pub(super) placed: Vec<PlacedSnapshot>,
 }
 
 /// The parts of a [`PlacedWindow`] a Space sync needs.
 #[derive(Clone, Copy, Debug)]
-struct PlacedSnapshot {
-    id: u64,
-    rect: Rectangle<i32, Logical>,
+pub(super) struct PlacedSnapshot {
+    pub(super) id: u64,
+    pub(super) rect: Rectangle<i32, Logical>,
+    /// `alpha_at(now)` at the remembered instant, for the renderer's reuse of
+    /// the list (see [`LayoutManager::placed_windows`]).
+    pub(super) alpha: f32,
 }
 
 pub(super) fn remember(state: &mut State, output: &smithay::output::Output, now: Instant) {
@@ -69,6 +72,7 @@ pub(super) fn remember(state: &mut State, output: &smithay::output::Output, now:
             return PlacedSnapshot {
                 id: placed.managed.id,
                 rect: placed.rect,
+                alpha: placed.alpha,
             };
         })
         .collect();

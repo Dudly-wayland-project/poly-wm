@@ -1012,6 +1012,10 @@ impl LayoutManager {
     /// screen away, and the caller decides whether that is worth drawing (the
     /// renderer skips whatever misses the output rectangle). `view` must be
     /// this output's projection at `now`, shared with the rest of the scene.
+    ///
+    /// This allocates and, for free or maximized participants, sorts. A frame
+    /// that already ran it through `remember_placements` should use
+    /// [`LayoutManager::placed_windows`] instead, which reuses that list.
     pub fn windows_on_output(
         &self,
         output: &smithay::output::Output,
@@ -1092,6 +1096,62 @@ impl LayoutManager {
                 } else {
                     (1, ranks.get(&window.id).copied().unwrap_or(usize::MAX))
                 };
+            });
+        }
+        return result;
+    }
+
+    /// [`LayoutManager::windows_on_output`], reusing the placement the layout
+    /// tick remembered for this frame when it matches `now`.
+    ///
+    /// The tick and the following Space sync already call `windows_on_output`
+    /// for every output. The renderer runs microseconds later at the same
+    /// `now`; recomputing the list there would pay for the projection, the
+    /// allocation and the sort a second time per output and per frame.
+    pub(crate) fn placed_windows<'a>(
+        &'a self,
+        output: &smithay::output::Output,
+        view: &WorkspaceView,
+        now: Instant,
+        space: &'a smithay::desktop::Space<Window>,
+    ) -> Vec<PlacedWindow<'a>> {
+        // Only a list projected at exactly `now` is valid: a layout change in
+        // between goes through another tick, which refreshes the cache.
+        let Some(cached) = self
+            .placement_cache
+            .get(output)
+            .filter(|cache| return cache.now == now)
+        else {
+            return self.windows_on_output(output, view, now, space);
+        };
+        let Some(layout) = self.outputs.get(output) else {
+            return Vec::new();
+        };
+        // The remembered list is in draw order, so walking it once and
+        // remembering the workspace each window was found on is enough; a
+        // per-window scan of the workspace stack would be quadratic.
+        let mut workspace_of = HashMap::with_capacity(cached.placed.len());
+        for (workspace, entry) in layout.workspaces.iter().enumerate() {
+            for id in entry.tiled.iter().chain(entry.floating.iter()) {
+                workspace_of.insert(*id, workspace);
+            }
+        }
+        let mut result = Vec::with_capacity(cached.placed.len());
+        for snapshot in &cached.placed {
+            let Some(managed) = self.windows.get(&snapshot.id) else {
+                continue;
+            };
+            let Some(workspace) = workspace_of.get(&snapshot.id).copied() else {
+                continue;
+            };
+            let Some(card) = view.cards.get(workspace) else {
+                continue;
+            };
+            result.push(PlacedWindow {
+                managed,
+                rect: snapshot.rect,
+                card: card.rect,
+                alpha: snapshot.alpha,
             });
         }
         return result;

@@ -670,6 +670,52 @@ fn cursor_motion_queues_only_the_outputs_under_the_pointer() {
 }
 
 #[test]
+fn remembered_placements_serve_the_renderer_at_the_same_instant() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 3);
+    let output = state.core.space.outputs().next().unwrap().clone();
+    let now = Instant::now();
+    super::super::space::remember_placements(&mut state, now);
+
+    let area = state.core.space.output_geometry(&output).unwrap();
+    let view = state.core.layout.view(&output, area, now);
+    let direct = state
+        .core
+        .layout
+        .windows_on_output(&output, &view, now, &state.core.space);
+    let reused = state
+        .core
+        .layout
+        .placed_windows(&output, &view, now, &state.core.space);
+
+    // Same windows, same order, same rectangles and alpha: the renderer must
+    // not be able to tell the two apart.
+    let summary = |placed: &[PlacedWindow<'_>]| {
+        return placed
+            .iter()
+            .map(|placed| return (placed.managed.id, placed.rect, placed.card, placed.alpha))
+            .collect::<Vec<_>>();
+    };
+    assert_eq!(summary(&direct), summary(&reused));
+    assert_eq!(reused.len(), ids.len());
+
+    // A list remembered for another instant is not reused: the projection
+    // would be stale, so the call falls back to computing it.
+    let later = now + Duration::from_millis(16);
+    let later_view = state.core.layout.view(&output, area, later);
+    let direct =
+        state
+            .core
+            .layout
+            .windows_on_output(&output, &later_view, later, &state.core.space);
+    let fresh = state
+        .core
+        .layout
+        .placed_windows(&output, &later_view, later, &state.core.space);
+    assert_eq!(summary(&direct), summary(&fresh));
+}
+
+#[test]
 fn remembered_placements_are_reused_only_for_the_same_instant() {
     let (_event_loop, mut display, mut state) = headless();
     let (_peers, _ids) = map_windows(&mut display, &mut state, 3);

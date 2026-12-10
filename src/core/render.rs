@@ -213,9 +213,7 @@ where
     // These copies are what makes the rest of this function borrow-free.
     let mut specs: Vec<RenderWindowSpec> = Vec::new();
     {
-        let placed = core
-            .layout
-            .windows_on_output(output, &view, now, &core.space);
+        let placed = core.layout.placed_windows(output, &view, now, &core.space);
         for placed in placed {
             let managed = placed.managed;
             // Workspaces that are off screen (or cards that the current zoom
