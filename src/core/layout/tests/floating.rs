@@ -719,3 +719,191 @@ fn a_maximize_handling_layout_keeps_the_window_in_its_column() {
     assert_eq!(managed.target_rect, area);
     assert!(managed.is_tiled());
 }
+
+#[test]
+fn maximize_survives_a_switch_between_layout_kinds() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let source = r#"layout("scrolling", {
+        handles_maximize: true,
+        arrange(ctx) {
+            const area = ctx.output.work_area;
+            const result = {};
+            for (const window of ctx.windows) {
+                result[window.id] = { x: area.x, y: area.y, w: window.maximized ? area.w : area.w / 2, h: area.h };
+            }
+            return result;
+        },
+    });"#;
+    let output = select(&mut state, source, "scrolling");
+    LayoutManager::focus_window_id(&mut state, ids[0]);
+    assert!(LayoutManager::set_maximized(&mut state, ids[0], true));
+    let area = LayoutManager::layout_area(&state, &output).unwrap();
+    assert_eq!(state.core.layout.windows[&ids[0]].target_rect, area);
+
+    // Switching to a layout that does not handle maximize hands the window
+    // back to the compositor's work-area stretch; it must not stay at the
+    // scrolling layout's rectangle or lose its maximized state.
+    LayoutManager::set_layout_on(&mut state, &output, None, "columns").unwrap();
+    assert!(state.core.layout.windows[&ids[0]].maximized);
+    // Read the value the new arrangement produced: a switch goes through the
+    // pending transaction, so `target()` sees it before it is applied.
+    assert_eq!(
+        target(&state, ids[0]),
+        LayoutManager::work_area(&state, &output).unwrap()
+    );
+}
+
+#[test]
+fn a_maximize_handling_layout_falls_back_when_arrange_throws() {
+    let (_event_loop, mut display, mut state) = headless();
+    state.core.layout.animations.enable = false;
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let good = r#"layout("scrolling", {
+        handles_maximize: true,
+        arrange(ctx) {
+            const area = ctx.output.work_area;
+            const result = {};
+            for (const window of ctx.windows) {
+                result[window.id] = { x: area.x, y: area.y, w: window.maximized ? area.w : area.w / 2, h: area.h };
+            }
+            return result;
+        },
+    });"#;
+    let output = select(&mut state, good, "scrolling");
+    LayoutManager::focus_window_id(&mut state, ids[0]);
+    assert!(LayoutManager::set_maximized(&mut state, ids[0], true));
+    let maximized = target(&state, ids[0]);
+
+    // The layout starts throwing while the window is maximized. A broken
+    // script must not strand the window at the old scrolling rectangle: the
+    // fallback takes over, and the maximized window gets the work area.
+    state.core.layout.programs = Some(load_programs(
+        r#"layout("scrolling", {
+            handles_maximize: true,
+            arrange(ctx) { throw Error("boom"); },
+        });"#,
+    ));
+    LayoutManager::relayout(&mut state);
+    assert_ne!(maximized, target(&state, ids[0]));
+    assert_eq!(
+        target(&state, ids[0]),
+        LayoutManager::work_area(&state, &output).unwrap()
+    );
+}
+
+#[test]
+fn the_maximize_effect_toggles_the_focused_window_and_agrees_with_the_action() {
+    let (_event_loop, mut display, mut state) = headless();
+    state.core.layout.animations.enable = false;
+    let (_peers, ids) = map_windows(&mut display, &mut state, 2);
+    let source = r#"layout("scrolling", {
+        handles_maximize: true,
+        arrange(ctx) {
+            const area = ctx.output.work_area;
+            const result = {};
+            for (const window of ctx.windows) {
+                result[window.id] = { x: area.x, y: area.y, w: window.maximized ? area.w : area.w / 2, h: area.h };
+            }
+            return result;
+        },
+        actions: {
+            "maximize-column"(ctx) { return { maximize: "toggle" }; },
+            "restore-column"(ctx) { return { maximize: false }; },
+        },
+    });"#;
+    let output = select(&mut state, source, "scrolling");
+    LayoutManager::focus_window_id(&mut state, ids[0]);
+    let half = target(&state, ids[0]);
+    let area = LayoutManager::layout_area(&state, &output).unwrap();
+
+    // The layout action flips `window.maximized`, the same state the
+    // `toggle-maximized` action reads, so the column widens.
+    LayoutManager::run_layout_action(&mut state, "maximize-column", &[]);
+    assert!(state.core.layout.windows[&ids[0]].maximized);
+    assert_eq!(target(&state, ids[0]), area);
+
+    // The compositor action restores it, and the layout lays the column back
+    // out at its stored width.
+    LayoutManager::set_maximized(&mut state, ids[0], false);
+    assert!(!state.core.layout.windows[&ids[0]].maximized);
+    assert_eq!(target(&state, ids[0]).size.w, half.size.w);
+
+    // Restoring an already-restored window is a no-op, not an error.
+    LayoutManager::run_layout_action(&mut state, "restore-column", &[]);
+    assert!(!state.core.layout.windows[&ids[0]].maximized);
+
+    // A second window keeps its own state: maximizing one does not touch the
+    // other.
+    LayoutManager::focus_window_id(&mut state, ids[1]);
+    LayoutManager::run_layout_action(&mut state, "maximize-column", &[]);
+    assert!(state.core.layout.windows[&ids[1]].maximized);
+    assert!(!state.core.layout.windows[&ids[0]].maximized);
+}
+
+#[test]
+fn the_maximize_effect_on_an_empty_workspace_does_nothing() {
+    let (_event_loop, _display, mut state) = headless();
+    state.core.layout.animations.enable = false;
+    let source = r#"layout("scrolling", {
+        handles_maximize: true,
+        arrange(ctx) { return {}; },
+        actions: { "maximize-column"(ctx) { return { maximize: "toggle" }; } },
+    });"#;
+    let output = state.core.space.outputs().next().unwrap().clone();
+    state.core.layout.programs = Some(load_programs(source));
+    LayoutManager::set_layout_on(&mut state, &output, None, "scrolling").unwrap();
+    // No window is focused, so the effect has nothing to act on. It must not
+    // panic or maximize some unrelated window.
+    LayoutManager::run_layout_action(&mut state, "maximize-column", &[]);
+    assert!(
+        state
+            .core
+            .layout
+            .windows
+            .values()
+            .all(|window| return !window.maximized)
+    );
+}
+
+#[test]
+fn inserting_next_to_a_maximized_column_keeps_the_order() {
+    let (_event_loop, mut display, mut state) = headless();
+    state.core.layout.animations.enable = false;
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let source = r#"layout("scrolling", {
+        handles_maximize: true,
+        arrange(ctx) {
+            const area = ctx.output.work_area;
+            const result = {};
+            ctx.windows.forEach((window, index) => {
+                const w = window.maximized ? area.w : Math.floor(area.w / 2);
+                result[window.id] = { x: area.x + index * (w + ctx.gap), y: area.y, w, h: area.h };
+            });
+            return result;
+        },
+        insert(ctx, window) {
+            const index = ctx.windows.findIndex((existing) => existing.id === ctx.focused);
+            return index >= 0 ? index + 2 : ctx.windows.length + 1;
+        },
+    });"#;
+    select(&mut state, source, "scrolling");
+    LayoutManager::focus_window_id(&mut state, ids[0]);
+    assert!(LayoutManager::set_maximized(&mut state, ids[0], true));
+
+    // A new window opens to the right of the focused (maximized) column, and
+    // the maximized column keeps its full width: inserting does not collapse
+    // a maximized column back to its stored width.
+    let (_peer, window) = mapped_window(&mut display, &mut state);
+    let new_id = state.core.layout.by_window(&window).unwrap().id;
+    let output = state.core.space.outputs().next().unwrap().clone();
+    assert_eq!(
+        state.core.layout.outputs[&output].ws().tiled,
+        vec![ids[0], new_id]
+    );
+    assert!(state.core.layout.windows[&ids[0]].maximized);
+    assert_eq!(
+        target(&state, ids[0]).size.w,
+        LayoutManager::layout_area(&state, &output).unwrap().size.w
+    );
+}

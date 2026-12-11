@@ -2701,13 +2701,15 @@ impl LayoutManager {
 
         let mut relaid_out = false;
         if let Some(request) = effects.maximize {
-            let target = state
-                .core
-                .layout
-                .outputs
-                .get(output)
-                .and_then(|layout| return layout.workspaces.get(index))
-                .and_then(|workspace| return workspace.focus);
+            // The action ran on the active workspace of `output`, so its
+            // focused window is the keyboard-focused one if it belongs there.
+            let target = focused_id(state).filter(|id| {
+                return state.core.layout.workspace_of(*id).is_some_and(
+                    |(window_output, workspace)| {
+                        return window_output == *output && workspace == index;
+                    },
+                );
+            });
             if let Some(id) = target {
                 let current = state
                     .core
