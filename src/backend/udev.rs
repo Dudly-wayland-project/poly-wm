@@ -870,6 +870,11 @@ impl Udev {
             return RenderResult::Skipped;
         };
 
+        // Pick up the previous frame's GPU fence if the GPU has finished it in
+        // the meantime. Polling never blocks: an unsignalled fence stays in
+        // flight and is checked again at the next frame or VBlank.
+        core.metrics.output(output).poll_gpu();
+
         // Whether this attempt has nothing to show but a moved pointer (see
         // the note at the render call).
         let only_moved;
@@ -987,6 +992,14 @@ impl Udev {
                     } else {
                         let feedback =
                             render::take_presentation_feedbacks(core, output, &result.states);
+                        // The fence KMS will wait on. Kept only to time GPU
+                        // completion; taking it before `queue_frame` avoids
+                        // borrowing `drm_output` twice. `SyncPoint` is `Clone`
+                        // and already shared, so this is a cheap handle copy.
+                        let primary_sync = match &result.primary_element {
+                            PrimaryPlaneElement::Swapchain(element) => Some(element.sync.clone()),
+                            PrimaryPlaneElement::Element(_) => None,
+                        };
                         let submit_started = Instant::now();
                         let submitted = output_device.drm_output.queue_frame(Some(feedback));
                         core.metrics
@@ -995,6 +1008,11 @@ impl Udev {
                             .record(submit_started.elapsed());
                         match submitted {
                             Ok(()) => {
+                                if let Some(sync) = primary_sync {
+                                    core.metrics
+                                        .output(output)
+                                        .record_gpu_submitted(submit_started, sync);
+                                }
                                 let sample = crate::core::metrics::presentation::FrameSample {
                                     target: core.monotonic_at_instant(now),
                                     interval: output
@@ -1138,6 +1156,9 @@ impl Udev {
         let frame_duration = frame_duration(&output);
 
         let completed = output_device.drm_output.frame_submitted();
+        // The VBlank also proves an earlier frame's fence can no longer be the
+        // one under measurement; record whatever the GPU finished.
+        core.metrics.output(&output).poll_gpu();
         if completed.as_ref().is_ok_and(|frame| return frame.is_some()) {
             let hardware = metadata.and_then(|metadata| {
                 return match metadata.time {

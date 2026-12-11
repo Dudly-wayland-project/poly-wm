@@ -78,12 +78,43 @@ pub struct OutputMetrics {
     pub submit: TimingStats,
     /// Explicit blocking GPU waits.
     pub sync_wait: TimingStats,
+    /// GPU execution time per frame, from the fence that KMS was handed.
+    ///
+    /// [`Self::draw`] stops when the command stream is queued; the GPU may
+    /// still be working for several more milliseconds, and on a weak GPU that
+    /// is where a composited 1080p frame actually misses the refresh. This is
+    /// measured by polling the frame's [`smithay::backend::renderer::sync::SyncPoint`]
+    /// without ever blocking the event loop.
+    pub gpu: TimingStats,
+    /// Frames whose GPU fence had still not signalled when it was next polled,
+    /// i.e. the GPU had not finished the frame before the next one was due.
+    pub gpu_slow_frames: u64,
+    /// A frame handed to KMS whose GPU completion has not been observed yet.
+    pub gpu_in_flight: Option<GpuSample>,
     /// Actual hardware timestamps and separate synthetic boundary counters.
     pub presentation: PresentationStats,
     /// Most recent frame durations, for percentiles.
     recent: [Duration; FRAME_HISTORY],
     /// Write index into [`Self::recent`].
     recent_len: usize,
+}
+
+/// One submitted frame's GPU fence, kept only to measure completion time.
+#[derive(Clone)]
+pub struct GpuSample {
+    /// When the frame was handed to KMS.
+    pub submitted_at: Instant,
+    /// The fence KMS will wait on before presenting the frame.
+    pub sync: smithay::backend::renderer::sync::SyncPoint,
+}
+
+impl std::fmt::Debug for GpuSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        return f
+            .debug_struct("GpuSample")
+            .field("submitted_at", &self.submitted_at)
+            .finish_non_exhaustive();
+    }
 }
 
 impl Default for OutputMetrics {
@@ -103,6 +134,9 @@ impl Default for OutputMetrics {
             draw: TimingStats::default(),
             submit: TimingStats::default(),
             sync_wait: TimingStats::default(),
+            gpu: TimingStats::default(),
+            gpu_slow_frames: 0,
+            gpu_in_flight: None,
             presentation: PresentationStats::default(),
             recent: [Duration::ZERO; FRAME_HISTORY],
             recent_len: 0,
@@ -158,6 +192,41 @@ impl OutputMetrics {
         if waited > self.worst_sync_wait {
             self.worst_sync_wait = waited;
         }
+        return;
+    }
+
+    /// Remember the fence of a frame just handed to KMS, replacing any pending one.
+    ///
+    /// The replaced sample is recorded as never having been polled to
+    /// completion: a new frame was submitted before the previous GPU fence was
+    /// observed, which is exactly the "GPU behind KMS" case this measures.
+    pub fn record_gpu_submitted(
+        &mut self,
+        submitted_at: Instant,
+        sync: smithay::backend::renderer::sync::SyncPoint,
+    ) {
+        if self.gpu_in_flight.take().is_some() {
+            self.gpu_slow_frames += 1;
+        }
+        self.gpu_in_flight = Some(GpuSample { submitted_at, sync });
+        return;
+    }
+
+    /// Poll the in-flight fence without blocking and record its completion.
+    ///
+    /// Called once per render attempt and at each VBlank, so a frame the GPU
+    /// finished in the meantime lands in the history; a fence that is still
+    /// unsignalled simply stays in flight.
+    pub fn poll_gpu(&mut self) {
+        let Some(sample) = &self.gpu_in_flight else {
+            return;
+        };
+        if !sample.sync.is_reached() {
+            return;
+        }
+        let elapsed = Instant::now().saturating_duration_since(sample.submitted_at);
+        self.gpu.record(elapsed);
+        self.gpu_in_flight = None;
         return;
     }
 
@@ -425,6 +494,29 @@ mod tests {
 
     fn interval() -> Duration {
         return Duration::from_micros(16_667);
+    }
+
+    #[test]
+    fn a_replaced_gpu_sample_marks_the_previous_frame_as_slow() {
+        use smithay::backend::renderer::sync::SyncPoint;
+
+        let now = Instant::now();
+        let mut metrics = OutputMetrics::default();
+        // A frame whose fence is already signalled is picked up by the next
+        // poll and lands in the history.
+        metrics.record_gpu_submitted(now, SyncPoint::signaled());
+        metrics.poll_gpu();
+        assert_eq!(metrics.gpu.snapshot().samples, 1);
+        assert_eq!(metrics.gpu_slow_frames, 0);
+        assert!(metrics.gpu_in_flight.is_none());
+
+        // Submitting again before polling means the previous fence was never
+        // observed to finish: the GPU was still busy when the next frame went
+        // out, which is exactly the slow-GPU case.
+        metrics.record_gpu_submitted(now, SyncPoint::signaled());
+        metrics.record_gpu_submitted(now, SyncPoint::signaled());
+        assert_eq!(metrics.gpu_slow_frames, 1);
+        return;
     }
 
     #[test]

@@ -494,6 +494,13 @@ fn print_metrics(metrics: &poly_ipc::Metrics) {
         print_timing("    draw (CPU)", &output.draw);
         print_timing("    submit", &output.submit);
         print_timing("    GPU explicit wait", &output.sync_wait);
+        print_timing("    GPU frame time", &output.gpu);
+        if output.gpu_slow_frames > 0 {
+            println!(
+                "    GPU behind: {} frame(s) submitted before the previous GPU fence signalled",
+                output.gpu_slow_frames
+            );
+        }
         let presentation = &output.presentation;
         println!(
             "    boundaries: DRM {}  fallback {}  estimated {}  nested {}  headless {}  VRR {}",

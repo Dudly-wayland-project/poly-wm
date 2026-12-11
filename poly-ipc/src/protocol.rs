@@ -331,6 +331,17 @@ pub struct OutputMetrics {
     /// Explicit blocking GPU waits only; zero-wait frames add no sample.
     #[serde(default)]
     pub sync_wait: TimingMetrics,
+    /// GPU execution time per frame, measured from the fence handed to KMS.
+    ///
+    /// Unlike [`Self::draw`] this runs until the GPU is done, so it is where a
+    /// composited frame actually misses the refresh on a weak GPU. Polled
+    /// without blocking the event loop, so a still-running fence is not a sample.
+    #[serde(default)]
+    pub gpu: TimingMetrics,
+    /// Frames whose GPU fence had not signalled when a new frame was submitted,
+    /// i.e. the GPU was still drawing the previous frame when the next one was due.
+    #[serde(default)]
+    pub gpu_slow_frames: u64,
     /// Hardware presentation and separately counted synthetic boundaries.
     #[serde(default)]
     pub presentation: PresentationMetrics,
@@ -765,6 +776,13 @@ mod tests {
                     last_prediction_error_ns: Some(-3),
                     ..Default::default()
                 },
+                gpu: TimingMetrics {
+                    samples: 3,
+                    total_ns: 90,
+                    p99_ns: 40,
+                    ..Default::default()
+                },
+                gpu_slow_frames: 2,
                 ..Default::default()
             },
         );

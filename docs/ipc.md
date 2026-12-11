@@ -356,13 +356,17 @@ conversions saturate at the wire type's maximum.
 | `draw` | CPU wall time in Smithay rendering/damage/plane-selection operations, including failed operations. This is not GPU execution time. |
 | `submit` | CPU wall time in KMS queueing or nested submission, including failed attempts. |
 | `sync_wait` | Timing summary of actual explicit GPU waits; frames with no wait add no sample. |
+| `gpu` | Timing summary of GPU execution per frame, from submission to the KMS fence signalling. Polled without blocking the event loop, so a fence still in flight adds no sample. |
+| `gpu_slow_frames` | Frames submitted while the previous frame's KMS fence had not yet signalled: the GPU was still drawing when the next frame was due. This is the count that grows on a GPU too weak for the frame. |
 
 `scene`, `draw`, `submit` and `sync_wait` are contained in `render`. They need not
 sum to it: renderer binding, feedback collection and other bookkeeping remain
 in the enclosing call. A no-damage attempt can still build a scene and perform
 damage checks. Outputs are forgotten when unplugged; their counters restart on
 reconnection. A long `draw` can include driver blocking, but these CPU probes
-cannot determine the GPU's own execution time or client preparation latency.
+cannot determine the GPU's own execution time or client preparation latency:
+that is what `gpu` and `gpu_slow_frames` are for, measured from the fence
+handed to KMS rather than from CPU command issuing.
 
 #### Actual presentation
 

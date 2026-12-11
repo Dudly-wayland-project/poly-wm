@@ -449,6 +449,8 @@ fn metrics(state: &State) -> poly_ipc::Metrics {
                 draw: metrics.draw.snapshot(),
                 submit: metrics.submit.snapshot(),
                 sync_wait: metrics.sync_wait.snapshot(),
+                gpu: metrics.gpu.snapshot(),
+                gpu_slow_frames: metrics.gpu_slow_frames,
                 presentation: metrics.presentation.snapshot(),
             },
         );
