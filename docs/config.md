@@ -1118,6 +1118,7 @@ switching layouts and detaching a window.
 | `ctx.output.work_area` | `{ x, y, w, h }` after layer-shell exclusive zones and `general.gap`. |
 | `ctx.workspace.id` | Layout-private workspace id. It follows the workspace when the stack is reordered; like window ids, it is only valid until the compositor restarts. |
 | `ctx.workspace.index` | 1-based position in the output's vertical workspace stack. |
+| `ctx.workspace.active` | Whether this workspace currently owns the output's screen. `arrange` also runs for other workspaces, so viewport or selection state should only be written when this is true. |
 | `ctx.windows` | Layout participants in logical order, excluding minimized and compositor-managed fullscreen windows; described below. Floating layouts receive their participants here too. |
 | `ctx.floating` | Array of independent floating window ids, bottom to top, excluding minimized and fullscreen windows. |
 | `ctx.fullscreen` | Array of fullscreen window ids. |

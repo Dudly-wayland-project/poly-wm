@@ -2252,6 +2252,7 @@ impl LayoutManager {
             workspace: LayoutWorkspace {
                 id: workspace.id,
                 index: index + 1,
+                active: layout.active == index,
             },
             layout_name: workspace.layout.clone(),
             tiled,

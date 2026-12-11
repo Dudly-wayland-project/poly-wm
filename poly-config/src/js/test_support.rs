@@ -97,7 +97,11 @@ pub(crate) fn layout_context() -> LayoutContext {
                 h: 800,
             },
         },
-        workspace: LayoutWorkspace { id: 7, index: 1 },
+        workspace: LayoutWorkspace {
+            id: 7,
+            index: 1,
+            active: true,
+        },
         windows: Vec::new(),
         floating: Vec::new(),
         fullscreen: Vec::new(),

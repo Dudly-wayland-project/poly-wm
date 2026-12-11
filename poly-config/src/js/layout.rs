@@ -101,6 +101,12 @@ pub struct LayoutWorkspace {
     pub id: u64,
     /// 1-based position in the output's workspace stack.
     pub index: usize,
+    /// Whether this workspace currently owns the output's screen.
+    ///
+    /// `arrange` also runs for workspaces that are not shown (a preview, a
+    /// reflow of an inactive workspace). A layout that keeps viewport or
+    /// selection state should only write it when this is true.
+    pub active: bool,
 }
 
 /// Everything a layout sees for one output.
@@ -514,6 +520,7 @@ impl LayoutPrograms {
         let workspace = new_object(ctx)?;
         set(ctx, &workspace, "id", context.workspace.id)?;
         set(ctx, &workspace, "index", context.workspace.index)?;
+        set(ctx, &workspace, "active", context.workspace.active)?;
         set(ctx, &table, "workspace", workspace)?;
 
         let windows = new_array(ctx)?;
@@ -1660,6 +1667,40 @@ mod tests {
         let programs = programs(&result);
         assert!(programs.handles_maximize("scrolling"));
         assert!(!programs.handles_maximize("plain"));
+    }
+
+    #[test]
+    fn arrange_sees_whether_its_workspace_is_active() {
+        let (_config, result) = expect_config(
+            "arrange-active",
+            r#"
+            layout("probe", {
+                arrange: ctx => ({ 3: { x: 0, y: 0, w: ctx.workspace.active ? 1 : 2, h: 1 } }),
+            });
+            "#,
+        );
+        let programs = programs(&result);
+        let mut context = two_windows();
+        context.workspace.active = true;
+        assert_eq!(
+            programs
+                .arrange("probe", &context)
+                .unwrap()
+                .get(&3)
+                .unwrap()
+                .w,
+            1
+        );
+        context.workspace.active = false;
+        assert_eq!(
+            programs
+                .arrange("probe", &context)
+                .unwrap()
+                .get(&3)
+                .unwrap()
+                .w,
+            2
+        );
     }
 
     #[test]

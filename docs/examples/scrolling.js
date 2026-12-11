@@ -81,24 +81,30 @@ function clamp(value, low, high) {
 }
 
 // Clamp the viewport and reveal the focused column if it scrolled away.
+//
+// `arrange` also runs for workspaces that are not on screen, and writing the
+// offset from one of those would undo the scroll position the user set while
+// the workspace was visible. Only the active workspace owns its viewport; the
+// others are projected from whatever offset they last stored.
 function viewport(ctx, state, columns, total) {
   const area = ctx.output.work_area;
   const maxOffset = Math.max(0, total - area.w);
   let offset = clamp(state.offset, 0, maxOffset);
 
-  const index = columnIndex(columns, ctx.focused);
-  if (index >= 0) {
-    const column = columns[index];
-    const right = column.left + column.width;
-    if (column.left < offset) {
-      offset = column.left;
-    } else if (right > offset + area.w) {
-      offset = right - area.w;
+  if (ctx.workspace.active) {
+    const index = columnIndex(columns, ctx.focused);
+    if (index >= 0) {
+      const column = columns[index];
+      const right = column.left + column.width;
+      if (column.left < offset) {
+        offset = column.left;
+      } else if (right > offset + area.w) {
+        offset = right - area.w;
+      }
+      offset = clamp(offset, 0, maxOffset);
     }
-    offset = clamp(offset, 0, maxOffset);
+    state.offset = offset;
   }
-
-  state.offset = offset;
   return offset;
 }
 
@@ -120,10 +126,13 @@ function resizeColumn(ctx, state, delta) {
   if (index < 0) {
     return null;
   }
-  const width = columns[index].width + delta;
-  state.widths[ctx.focused] = clamp(width, MIN_COLUMN_WIDTH, ctx.output.work_area.w);
-  // Like niri: changing the width restores a maximized column, and the resize
-  // applies to the stored width so the new width is visible immediately.
+  // Resize the *stored* width, not the presented one. A maximized column is
+  // presented at the view area, so `columns[index].width + delta` would clamp
+  // straight back to the view area and the key would do nothing.
+  const stored = state.widths[ctx.focused] ?? defaultWidth(ctx.output.work_area);
+  state.widths[ctx.focused] = clamp(stored + delta, MIN_COLUMN_WIDTH, ctx.output.work_area.w);
+  // Like niri: changing the width restores a maximized column so the new width
+  // is visible.
   const maximized = (ctx.windows.find((window) => window.id === ctx.focused) || {}).maximized;
   return maximized ? { maximize: false, relayout: true } : { relayout: true };
 }
@@ -146,7 +155,12 @@ function centerColumn(ctx, state) {
     return null;
   }
   const column = columns[index];
-  state.offset = column.left + column.width / 2 - ctx.output.work_area.w / 2;
+  // Clamp to the scrollable range so centering the last column cannot leave an
+  // empty strip at the right, which the next `arrange` would then clamp and
+  // turn into a visible jump.
+  const total = columns.length ? columns[columns.length - 1].left + columns[columns.length - 1].width : 0;
+  const maxOffset = Math.max(0, total - ctx.output.work_area.w);
+  state.offset = clamp(column.left + column.width / 2 - ctx.output.work_area.w / 2, 0, maxOffset);
   return { relayout: true };
 }
 
@@ -196,23 +210,16 @@ layout("scrolling", {
 
   actions: {
     "focus-left"(ctx) {
-      const state = stateFor(ctx);
-      const { columns } = measure(ctx, state);
+      const { columns } = measure(ctx, stateFor(ctx));
       const index = columnIndex(columns, ctx.focused);
-      if (index < 0) {
-        return focusAt(ctx, 0);
-      }
-      return focusAt(ctx, index - 1);
+      // No focus yet (a fresh workspace) treats "left" as "the first column".
+      return focusAt(ctx, index < 0 ? 0 : index - 1);
     },
 
     "focus-right"(ctx) {
-      const state = stateFor(ctx);
-      const { columns } = measure(ctx, state);
+      const { columns } = measure(ctx, stateFor(ctx));
       const index = columnIndex(columns, ctx.focused);
-      if (index < 0) {
-        return focusAt(ctx, 0);
-      }
-      return focusAt(ctx, index + 1);
+      return focusAt(ctx, index < 0 ? 0 : index + 1);
     },
 
     "focus-first"(ctx) {
