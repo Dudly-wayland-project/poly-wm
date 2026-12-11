@@ -13,6 +13,7 @@
 //! and the reported Shift is what the binding says.
 
 pub mod click_grab;
+pub mod column_resize_grab;
 pub mod move_grab;
 pub mod resize_grab;
 pub mod scroll_tracker;
@@ -38,6 +39,7 @@ use smithay::wayland::seat::WaylandFocus as _;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
 use tracing::{debug, trace, warn};
 
+use self::column_resize_grab::ColumnResizeGrab;
 use self::move_grab::MoveGrab;
 use self::resize_grab::ResizeGrab;
 use crate::core::actions::do_action;
@@ -1190,7 +1192,9 @@ pub(crate) fn drag_grab_active(state: &State) -> bool {
     };
     return pointer
         .with_grab(|_, grab| {
-            return grab.as_any().is::<MoveGrab>() || grab.as_any().is::<ResizeGrab>();
+            return grab.as_any().is::<MoveGrab>()
+                || grab.as_any().is::<ResizeGrab>()
+                || grab.as_any().is::<ColumnResizeGrab>();
         })
         .unwrap_or(false);
 }
@@ -1268,6 +1272,149 @@ fn absolute_position_transformed<B: InputBackend>(
 mod tests {
     use super::*;
     use poly_ipc::Action;
+
+    #[test]
+    fn column_resize_pointer_frames_release_and_escape_restore_width() {
+        use crate::core::test_support::{headless, load_programs, mapped_window};
+        use smithay::input::pointer::{Focus, GrabStartData};
+
+        let (_event_loop, mut display, mut state) = headless();
+        let programs = load_programs(include_str!("../../../docs/examples/scrolling.js"));
+        state.core.config.general.animations.enable = false;
+        state
+            .core
+            .layout
+            .set_config(&state.core.config, Some(programs));
+        state.core.config.window_drag.threshold = 4.0;
+        state.core.config.window_drag.escape_cancels = true;
+        let output = state.core.space.outputs().next().unwrap().clone();
+        LayoutManager::set_layout_on(&mut state, &output, None, "scrolling").unwrap();
+        let (_peer, window) = mapped_window(&mut display, &mut state);
+        LayoutManager::relayout(&mut state);
+        let id = state.core.layout.by_window(&window).unwrap().id;
+        LayoutManager::focus_window_id(&mut state, id);
+        let pointer = state.core.seat.get_pointer().unwrap();
+        let width = |state: &State| {
+            return state
+                .core
+                .layout
+                .by_id(id)
+                .unwrap()
+                .window
+                .toplevel()
+                .unwrap()
+                .with_pending_state(|pending| return pending.size.unwrap().w);
+        };
+        let original = width(&state);
+        for (left, cancel) in [(false, false), (true, true)] {
+            let rect = state
+                .core
+                .layout
+                .by_id(id)
+                .unwrap()
+                .rect_at(std::time::Instant::now());
+            let location = Point::from((
+                f64::from(rect.loc.x)
+                    + if left {
+                        1.0
+                    } else {
+                        f64::from(rect.size.w) - 1.0
+                    },
+                f64::from(rect.loc.y) + 10.0,
+            ));
+            let before = width(&state);
+            let grab = ColumnResizeGrab::new(
+                &mut state,
+                &window,
+                GrabStartData {
+                    focus: None,
+                    button: 0x111,
+                    location,
+                },
+            )
+            .unwrap();
+            pointer.set_grab(&mut state, grab, SERIAL_COUNTER.next_serial(), Focus::Clear);
+            assert!(drag_grab_active(&state));
+            pointer.motion(
+                &mut state,
+                None,
+                &MotionEvent {
+                    location: location + Point::from((if left { 2000.0 } else { -2000.0 }, 0.0)),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: InputTime::from_millis(1),
+                },
+            );
+            pointer.frame(&mut state);
+            assert_eq!(width(&state), 160);
+            // Both halves grow the column when dragged outward.
+            let delta = if left { -80.0 } else { 80.0 };
+            pointer.motion(
+                &mut state,
+                None,
+                &MotionEvent {
+                    location: location + Point::from((delta, 0.0)),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: InputTime::from_millis(1),
+                },
+            );
+            pointer.frame(&mut state);
+            assert_eq!(width(&state), before + 80);
+            if cancel {
+                assert!(cancel_pointer_grab(
+                    &mut state,
+                    SERIAL_COUNTER.next_serial(),
+                    InputTime::from_millis(2)
+                ));
+                assert_eq!(width(&state), before);
+            } else {
+                end_drag_grab(
+                    &mut state,
+                    SERIAL_COUNTER.next_serial(),
+                    InputTime::from_millis(2),
+                );
+                assert_eq!(width(&state), original + 80);
+            }
+            assert!(!drag_grab_active(&state));
+            assert!(!pointer.is_grabbed());
+        }
+
+        LayoutManager::set_maximized(&mut state, id, true);
+        let rect = state
+            .core
+            .layout
+            .by_id(id)
+            .unwrap()
+            .rect_at(std::time::Instant::now());
+        let location = rect.loc.to_f64() + Point::from((1.0, 10.0));
+        let grab = ColumnResizeGrab::new(
+            &mut state,
+            &window,
+            GrabStartData {
+                focus: None,
+                button: 0x111,
+                location,
+            },
+        )
+        .unwrap();
+        pointer.set_grab(&mut state, grab, SERIAL_COUNTER.next_serial(), Focus::Clear);
+        pointer.motion(
+            &mut state,
+            None,
+            &MotionEvent {
+                location: location - Point::from((40.0, 0.0)),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::from_millis(3),
+            },
+        );
+        pointer.frame(&mut state);
+        assert!(!state.core.layout.by_id(id).unwrap().maximized);
+        assert!(cancel_pointer_grab(
+            &mut state,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::from_millis(4)
+        ));
+        assert!(state.core.layout.by_id(id).unwrap().maximized);
+    }
 
     fn keybind(spec: &str) -> Keybind {
         return Keybind {

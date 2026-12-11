@@ -907,3 +907,45 @@ fn inserting_next_to_a_maximized_column_keeps_the_order() {
         LayoutManager::layout_area(&state, &output).unwrap().size.w
     );
 }
+
+#[test]
+fn a_layout_can_hide_a_window_without_minimizing_it() {
+    let (_event_loop, mut display, mut state) = headless();
+    state.core.layout.animations.enable = false;
+    let (_peers, ids) = map_windows(&mut display, &mut state, 2);
+    let source = r#"layout("stack", {
+        handles_maximize: true,
+        arrange(ctx) {
+            const area = ctx.output.work_area;
+            const result = {};
+            // Only the first window shows; the rest are stacked behind it.
+            ctx.windows.forEach((window, index) => {
+                result[window.id] = index === 0 ? { x: area.x, y: area.y, w: area.w, h: area.h } : null;
+            });
+            return result;
+        },
+    });"#;
+    select(&mut state, source, "stack");
+    LayoutManager::relayout(&mut state);
+    let output = state.core.space.outputs().next().unwrap().clone();
+    let area = LayoutManager::layout_area(&state, &output).unwrap();
+
+    assert_eq!(target(&state, ids[0]), area);
+    // The hidden window reserves no geometry and is not drawn.
+    assert!(state.core.layout.windows[&ids[1]].layout_hidden);
+    let view = state.core.layout.view(&output, area, Instant::now());
+    let drawn = state
+        .core
+        .layout
+        .windows_on_output(&output, &view, Instant::now(), &state.core.space)
+        .iter()
+        .map(|placed| return placed.managed.id)
+        .collect::<Vec<_>>();
+    assert_eq!(drawn, vec![ids[0]]);
+    // It is still minimized == false, so the taskbar and IPC keep it.
+    assert!(!state.core.layout.windows[&ids[1]].minimized);
+
+    // Switching to a layout that does not hide brings it back.
+    LayoutManager::set_layout_on(&mut state, &output, None, "columns").unwrap();
+    assert!(!state.core.layout.windows[&ids[1]].layout_hidden);
+}

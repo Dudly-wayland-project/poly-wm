@@ -50,6 +50,38 @@ pub struct LayoutRect {
     pub h: i32,
 }
 
+/// What `arrange(ctx)` returned: geometry for the visible windows, and the ids
+/// it asked to hide.
+///
+/// A hidden window stays in the compositor's layout order and keeps its slot in
+/// `ctx.windows` on the next call, but it is not drawn and reserves no geometry.
+/// A scrolling layout uses this for the inactive windows stacked in a column:
+/// one window shows, the rest are hidden until selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArrangeResult {
+    /// Visible windows and their output rectangles.
+    pub rects: HashMap<u64, LayoutRect>,
+    /// Participants that stay in the next context but are not mapped or drawn.
+    pub hidden: std::collections::HashSet<u64>,
+}
+
+impl ArrangeResult {
+    /// Whether the layout placed nothing and hid nothing.
+    pub fn is_empty(&self) -> bool {
+        return self.rects.is_empty() && self.hidden.is_empty();
+    }
+
+    /// The rectangle for a visible window.
+    pub fn get(&self, id: &u64) -> Option<&LayoutRect> {
+        return self.rects.get(id);
+    }
+
+    /// Number of visible windows.
+    pub fn len(&self) -> usize {
+        return self.rects.len();
+    }
+}
+
 /// One window passed to `arrange(ctx)`.
 #[derive(Debug, Clone)]
 pub struct LayoutWindow {
@@ -119,6 +151,10 @@ pub struct LayoutContext {
     /// Layout participants in logical order, including floating-layout members.
     /// Minimized and compositor-managed fullscreen windows are excluded.
     pub windows: Vec<LayoutWindow>,
+    /// Complete participant order, including minimized and fullscreen windows.
+    /// Scripts can preserve column membership while a participant is absent
+    /// from `windows`; geometry and action orders still use `windows` only.
+    pub window_order: Vec<u64>,
     /// Independent floating window ids, bottom to top, excluding minimized and
     /// fullscreen windows. Floating-layout participants remain in `windows`.
     pub floating: Vec<u64>,
@@ -315,6 +351,15 @@ impl LayoutPrograms {
             .any(|program| return program.name == name);
     }
 
+    /// Whether a layout defines an action by this name.
+    pub fn has_action(&self, name: &str, action: &str) -> bool {
+        return self
+            .programs
+            .iter()
+            .find(|program| return program.name == name)
+            .is_some_and(|program| return program.actions.contains_key(action));
+    }
+
     /// Interaction and fallback policy; unknown names use native tiling.
     pub fn kind(&self, name: &str) -> LayoutKind {
         return self
@@ -352,7 +397,7 @@ impl LayoutPrograms {
         &self,
         name: &str,
         context: &LayoutContext,
-    ) -> Result<HashMap<u64, LayoutRect>, LayoutError> {
+    ) -> Result<ArrangeResult, LayoutError> {
         let Some(program) = self.find(name) else {
             return Err(no_layout(name));
         };
@@ -530,6 +575,14 @@ impl LayoutPrograms {
                 .map_err(|err| return context_error(ctx, &err))?;
         }
         set(ctx, &table, "windows", windows)?;
+
+        let order = new_array(ctx)?;
+        for (index, id) in context.window_order.iter().enumerate() {
+            order
+                .set(index, *id)
+                .map_err(|err| return context_error(ctx, &err))?;
+        }
+        set(ctx, &table, "window_order", order)?;
 
         let floating = new_array(ctx)?;
         for (index, id) in context.floating.iter().enumerate() {
@@ -995,10 +1048,7 @@ fn action_name(value: &Value, path: &str, errors: &mut Errors) -> Option<String>
 /// JavaScript object keys are strings, so the id is parsed from the key. An
 /// array is rejected explicitly: its keys are `0..n`, which would silently
 /// look like window ids.
-fn parse_result<'js>(
-    ctx: &Ctx<'js>,
-    value: JsValue<'js>,
-) -> Result<HashMap<u64, LayoutRect>, LayoutError> {
+fn parse_result<'js>(ctx: &Ctx<'js>, value: JsValue<'js>) -> Result<ArrangeResult, LayoutError> {
     if value.is_undefined() || value.is_null() {
         return Err(LayoutError {
             message: format!(
@@ -1021,7 +1071,7 @@ fn parse_result<'js>(
         });
     };
 
-    let mut result = HashMap::new();
+    let mut result = ArrangeResult::default();
     for entry in object.props::<String, JsValue>() {
         let (key, value) = match entry {
             Ok(pair) => pair,
@@ -1042,6 +1092,12 @@ fn parse_result<'js>(
                 });
             }
         };
+        // `null` and `{ hidden: true }` both mean "do not show this window".
+        // A window stacked behind another in the same column uses it.
+        if value.is_null() || value.is_undefined() {
+            result.hidden.insert(id);
+            continue;
+        }
         let Some(rect) = value.as_object() else {
             return Err(LayoutError {
                 message: format!(
@@ -1050,6 +1106,23 @@ fn parse_result<'js>(
                 ),
             });
         };
+        let hidden = rect.get::<_, JsValue>("hidden").map_err(|err| {
+            return LayoutError {
+                message: format!(
+                    "cannot read window {id} field hidden: {}",
+                    super::format_error(ctx, &err)
+                ),
+            };
+        })?;
+        if !hidden.is_undefined() && hidden.as_bool().is_none() {
+            return Err(LayoutError {
+                message: format!("window {id} field hidden must be a boolean"),
+            });
+        }
+        if hidden.as_bool() == Some(true) {
+            result.hidden.insert(id);
+            continue;
+        }
         let x = number_field(ctx, rect, "x", id)?;
         let y = number_field(ctx, rect, "y", id)?;
         let w = number_field(ctx, rect, "w", id)?;
@@ -1059,7 +1132,7 @@ fn parse_result<'js>(
                 message: format!("arrange() geometry for window {id} has a non-positive size"),
             });
         }
-        result.insert(id, LayoutRect { x, y, w, h });
+        result.rects.insert(id, LayoutRect { x, y, w, h });
     }
     return Ok(result);
 }
@@ -1573,6 +1646,35 @@ mod tests {
             .arrange("bad", &two_windows())
             .unwrap_err();
         assert!(err.message.contains("not an array"), "{err}");
+    }
+
+    #[test]
+    fn arrange_hidden_entries_are_explicit_and_validated() {
+        for expression in ["null", "undefined", "{ hidden: true }"] {
+            let (_, loaded) = expect_config(
+                "hidden-entry",
+                &format!(
+                    "layout('stack', ctx => ({{ 3: {expression}, 4: {{ x: 0, y: 0, w: 10, h: 20 }} }}));"
+                ),
+            );
+            let result = programs(&loaded).arrange("stack", &two_windows()).unwrap();
+            assert_eq!(result.hidden, [3].into_iter().collect());
+            assert_eq!(result.len(), 1);
+            assert!(!result.is_empty());
+        }
+        for expression in [
+            "{ hidden: 'yes' }",
+            "{ get hidden() { throw Error('hidden getter'); } }",
+        ] {
+            let (_, loaded) = expect_config(
+                "invalid-hidden",
+                &format!("layout('stack', ctx => ({{ 3: {expression} }}));"),
+            );
+            let err = programs(&loaded)
+                .arrange("stack", &two_windows())
+                .unwrap_err();
+            assert!(err.message.contains("hidden"), "{err}");
+        }
     }
 
     #[test]

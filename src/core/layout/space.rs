@@ -164,7 +164,9 @@ fn placements(state: &mut State, now: Instant) -> Vec<(u64, Point<i32, Logical>)
         .layout
         .windows
         .values()
-        .filter(|window| return !window.minimized && !known.contains(&window.id))
+        .filter(|window| {
+            return !window.minimized && !window.layout_hidden && !known.contains(&window.id);
+        })
         .map(|window| return (window.id, window.content_rect(window.rect_at(now)).loc))
         .collect::<Vec<_>>();
     fallback.sort_unstable_by_key(|(id, _)| return *id);

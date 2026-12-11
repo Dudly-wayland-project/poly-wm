@@ -280,6 +280,26 @@ fn start_resize(state: &mut State, button: u32, target: Option<Window>) {
     };
 
     let pick = state.core.config.window_drag.resize_pick;
+    if state
+        .core
+        .layout
+        .by_window(&window)
+        .is_some_and(|managed| return managed.is_tiled())
+    {
+        let start_data = GrabStartData {
+            focus: None,
+            button,
+            location,
+        };
+        if let Some(grab) = crate::core::input::column_resize_grab::ColumnResizeGrab::new(
+            state, &window, start_data,
+        ) {
+            pointer.set_grab(state, grab, SERIAL_COUNTER.next_serial(), Focus::Clear);
+            state.core.cursor_status = CursorImageStatus::Named(CursorIcon::EwResize);
+            state.core.queue_redraw_all();
+        }
+        return;
+    }
     let mut edges = resize_grab::pick_edges(rect, location, pick);
     if edges.is_empty() {
         if !from_ipc {

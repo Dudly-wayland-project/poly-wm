@@ -85,6 +85,7 @@ pub(crate) fn warning_text(result: &ConfigLoadResult) -> Vec<String> {
 /// A minimal context for calling layout actions directly in tests.
 pub(crate) fn layout_context() -> LayoutContext {
     return LayoutContext {
+        window_order: Vec::new(),
         output: LayoutOutput {
             name: "WL-1".into(),
             width: 1280,

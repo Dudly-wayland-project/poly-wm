@@ -429,7 +429,7 @@ pub(crate) fn take_closing_snapshot(
         let managed = state.core.layout.by_root(root)?;
         // A minimized window is not on screen: there is no frame to bake, and
         // closing it must not pop a snapshot out of nowhere.
-        if managed.minimized {
+        if managed.minimized || managed.layout_hidden {
             return None;
         }
         let output = managed.output.clone()?;

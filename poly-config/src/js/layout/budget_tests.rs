@@ -13,6 +13,7 @@ fn arrange_result_getters_and_proxy_traps_are_bounded() {
     for (name, expression) in [
         ("entry", "({ get 1() { while (true) {} } })"),
         ("coordinate", "({ 1: { get x() { while (true) {} } } })"),
+        ("hidden", "({ 1: { get hidden() { while (true) {} } } })"),
         ("keys", "new Proxy({}, { ownKeys() { while (true) {} } })"),
         (
             "descriptor",

@@ -1044,12 +1044,18 @@ workspace of the focused output. A layout function:
 - runs on the compositor thread, so it must not block or start threads;
 - has one budget of ten milliseconds for the complete call, including context
   construction, result getters and exception formatting;
-- must return an object keyed by window id, with `{ x, y, w, h }` values;
-- must return positive widths and heights.
+- must return an object keyed by window id, with `{ x, y, w, h }` values for
+  placed windows; it may return `null`, `undefined` or `{ hidden: true }` for a participant
+  that should retain its order but be taken off screen;
+- must return positive widths and heights for placed windows.
 
 An array is rejected: the window ids are the keys of the result, not its
-positions. With `kind: "tiling"`, a layout participant missing from the result
-is arranged by the built-in column fallback. With `kind: "floating"`, an omitted
+positions. Hidden windows retain their compositor-owned order and remain in
+`ctx.window_order`, but are unmapped and neither drawn nor hit-tested until a
+later arrangement places them. They also remain in `ctx.windows` while neither
+minimized nor compositor-managed fullscreen. With `kind: "tiling"`, a layout
+participant missing from the result is arranged by the built-in column fallback.
+With `kind: "floating"`, an omitted
 participant keeps its saved floating position and size. Independent floating
 windows keep their own geometry; returned ids outside the layout's participants
 are ignored (except fullscreen ids when `handles_fullscreen` is enabled).
@@ -1120,6 +1126,7 @@ switching layouts and detaching a window.
 | `ctx.workspace.index` | 1-based position in the output's vertical workspace stack. |
 | `ctx.workspace.active` | Whether this workspace currently owns the output's screen. `arrange` also runs for other workspaces, so viewport or selection state should only be written when this is true. |
 | `ctx.windows` | Layout participants in logical order, excluding minimized and compositor-managed fullscreen windows; described below. Floating layouts receive their participants here too. |
+| `ctx.window_order` | Complete tiled participant order, including minimized and compositor-managed fullscreen windows. Useful for preserving groups while some participants are absent from `ctx.windows`. |
 | `ctx.floating` | Array of independent floating window ids, bottom to top, excluding minimized and fullscreen windows. |
 | `ctx.fullscreen` | Array of fullscreen window ids. |
 | `ctx.focused` | Focused window id, or `undefined`. |
@@ -1207,11 +1214,37 @@ mapped, and the rectangle it returns is where the window opens. A mapping
 window therefore fades in at its final slot and does not flash at a centered
 position first.
 
-[`docs/examples/scrolling.js`](examples/scrolling.js) is a complete
-one-window-per-column scrolling layout built from these pieces: per-workspace
-width, viewport and maximized state, focused-column following, column
-reordering, resizing and niri-style `maximize-column`. It is the reference for
-extending the same state to multi-window columns and consume/expel.
+[`docs/examples/scrolling.js`](examples/scrolling.js) is a complete niri-inspired
+scrolling layout built from these pieces: per-workspace columns, widths and
+viewport, split or tabbed multi-window columns, consume/expel, column and window
+reordering, keyboard and pointer resizing, and `maximize-column`. Its Win+right
+button drag resizes the focused tiled column; floating windows retain the normal
+interactive resize behavior.
+
+The example sets `Mod` to Win/Super and provides these bindings:
+
+| Binding | Behavior |
+| --- | --- |
+| `Mod+Left` / `Mod+Right` | Focus the previous / next column. |
+| `Mod+Up` / `Mod+Down` | Focus the previous / next window in the column. |
+| `Mod+Shift+Left` / `Mod+Shift+Right` | Move the whole column. |
+| `Mod+Shift+Up` / `Mod+Shift+Down` | Reorder windows within the column. |
+| `Mod+[` | Consume the first window of the next column into this column. |
+| `Mod+]` | Expel the focused window into a new column on the right. |
+| `Mod+T` | Toggle split / tabbed display for this column. Tabbed display shows only the selected window; it does not draw a tab bar. |
+| `Mod+Minus` / `Mod+Equal` | Decrease / increase column width by 64 logical pixels. |
+| `Mod+MouseRight` | Drag to resize the column; release to keep the width, Escape to restore it. |
+| `Mod+W` | Center the focused column within the available scroll range. |
+| `Mod+Shift+F` | Toggle column maximization. |
+
+For scripted tiling layouts declaring `resize-column`, `resize-window` invokes
+that action with `["0", "begin"]`, then `[delta, "update"]` once per pointer frame,
+and finally `["0", "end"]` on release or `["0", "cancel"]` on Escape. `delta` is a
+string containing the total horizontal displacement in logical pixels since
+the press, with its sign reversed for a press in the left half of the window.
+The script stores the original width on `begin` and restores it on `cancel`.
+The usual `window_drag.threshold` and `window_drag.escape_cancels` settings apply.
+Layouts without this action keep their existing resize behavior.
 
 Each entry in `ctx.windows` has:
 

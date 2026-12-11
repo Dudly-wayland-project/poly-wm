@@ -33,8 +33,8 @@ pub use default_config::{DEFAULT_CONFIG, write_default};
 pub use error::{ConfigError, ConfigMessage, LocateError};
 pub use glob::{device_matches, glob_matches};
 pub use js::layout::{
-    LayoutContext, LayoutEffects, LayoutError, LayoutOutput, LayoutPrograms, LayoutRect,
-    LayoutWindow, LayoutWorkspace, MaximizeEffect,
+    ArrangeResult, LayoutContext, LayoutEffects, LayoutError, LayoutOutput, LayoutPrograms,
+    LayoutRect, LayoutWindow, LayoutWorkspace, MaximizeEffect,
 };
 pub use js::{ConfigLoadResult, load, load_file};
 pub use locate::{ConfigSource, locate_config};

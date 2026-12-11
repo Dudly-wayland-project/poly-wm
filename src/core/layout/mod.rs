@@ -81,6 +81,13 @@ pub struct ManagedWindow {
     /// from the space: it is not drawn, hit-tested or sent frame callbacks, and
     /// the layout reflows over its slot. Focusing it restores it.
     pub minimized: bool,
+    /// Whether the current layout asked to hide this window.
+    ///
+    /// Unlike [`Self::minimized`] this is the layout's decision, not the user's:
+    /// a scrolling layout hides the inactive windows stacked in a column. It is
+    /// recomputed on every arrangement, so a layout that stops hiding the window
+    /// brings it back without touching the minimize state.
+    pub layout_hidden: bool,
     /// Whether it is fullscreen.
     pub fullscreen: Option<FullscreenMode>,
     /// Maximize to the output work area; membership and restore geometry survive.
@@ -405,7 +412,7 @@ struct WorkspaceLayoutInput {
     fullscreen: Vec<u64>,
 }
 
-/// The window `workspace` should focus, skipping minimized windows.
+/// The window `workspace` should focus, skipping minimized and hidden windows.
 ///
 /// Floating windows come first (they are on top), then the last tiled one.
 /// This is [`Workspace`]'s preferred focus with the windows the user hid left
@@ -418,7 +425,7 @@ fn visible_focus(state: &State, workspace: &Workspace) -> Option<u64> {
             .layout
             .windows
             .get(id)
-            .is_some_and(|window| return !window.minimized);
+            .is_some_and(|window| return !window.minimized && !window.layout_hidden);
     };
     let remembered = workspace.focus.filter(|id| {
         return workspace.contains(*id) && visible(id);
@@ -1040,8 +1047,9 @@ impl LayoutManager {
             };
             // A minimized window is still in the workspace list but not on
             // screen: the renderer must not draw it, and `sync_space` must not
-            // map it back into the space.
-            if managed.minimized {
+            // map it back into the space. A layout-hidden window is the same:
+            // it keeps its order but another window in its column is shown.
+            if managed.minimized || managed.layout_hidden {
                 return;
             }
             let Some(rect) = view.project(workspace, managed.rect_at(now)) else {
@@ -1339,6 +1347,24 @@ impl LayoutManager {
         return state.core.layout.handles_maximize(&entry.layout);
     }
 
+    /// Whether the active layout of the focused output defines `action`.
+    ///
+    /// Used by `resize-window` to choose a scripted column resize grab.
+    pub fn active_layout_has_action(state: &State, action: &str) -> bool {
+        let Some(output) = Self::active_output(state) else {
+            return false;
+        };
+        let Some(name) = state.core.layout.layout_name(&output) else {
+            return false;
+        };
+        return state
+            .core
+            .layout
+            .programs
+            .as_ref()
+            .is_some_and(|programs| return programs.has_action(name, action));
+    }
+
     fn ensure_output(&mut self, output: &smithay::output::Output) {
         if self.outputs.contains_key(output) {
             return;
@@ -1477,6 +1503,7 @@ impl LayoutManager {
             layout_managed: true,
             layout_kind,
             minimized: false,
+            layout_hidden: false,
             fullscreen: None,
             maximized: false,
             decoration_height: title_height,
@@ -1609,6 +1636,7 @@ impl LayoutManager {
             layout_managed: !floating,
             layout_kind,
             minimized: false,
+            layout_hidden: false,
             fullscreen: None,
             maximized: initially_maximized(window),
             decoration_height: title_height,
@@ -2078,6 +2106,24 @@ impl LayoutManager {
         // border) instead of the work-area stretch below.
         let handles_maximize =
             state.core.layout.handles_maximize(layout_name) && script_result.is_some();
+        // Windows the layout asked to hide (the inactive windows stacked in a
+        // scrolling column). They keep their place in the tiled list but are
+        // not placed, drawn or hit-tested; `apply_desired_scoped` removes them
+        // from the space by leaving them out of `desired`.
+        for id in input
+            .tiled
+            .iter()
+            .copied()
+            .chain(input.floating.iter().copied())
+        {
+            if let Some(window) = state.core.layout.windows.get_mut(&id) {
+                window.layout_hidden = window.layout_managed
+                    && window.fullscreen.is_none()
+                    && script_result
+                        .as_ref()
+                        .is_some_and(|result| return result.hidden.contains(&id));
+            }
+        }
         if let Some(result) = script_result
             .as_ref()
             .filter(|_| return kind == LayoutKind::Tiling)
@@ -2087,7 +2133,7 @@ impl LayoutManager {
                 .iter()
                 .filter(|id| return !input.fullscreen.contains(id));
             for id in expected {
-                if !result.contains_key(id) {
+                if !result.rects.contains_key(id) && !result.hidden.contains(id) {
                     let key = format!("missing:{}:{index}:{layout_name}:{id}", output.name());
                     if state.core.layout.warned.insert(key) {
                         warn!(
@@ -2109,10 +2155,15 @@ impl LayoutManager {
             let Some(window) = state.core.layout.windows.get(&id) else {
                 continue;
             };
+            // A layout-hidden window reserves no geometry; leaving it out of
+            // `desired` is what takes it off screen.
+            if window.layout_hidden && window.fullscreen.is_none() {
+                continue;
+            }
             let rect = if window.fullscreen == Some(FullscreenMode::Fullscreen) {
                 match script_result
                     .as_ref()
-                    .and_then(|result| return result.get(&id))
+                    .and_then(|result| return result.rects.get(&id))
                 {
                     Some(rect) if handles_fullscreen => from_layout_rect(*rect),
                     _ => output_rect,
@@ -2121,7 +2172,7 @@ impl LayoutManager {
                 match script_result
                     .as_ref()
                     .filter(|_| return handles_maximize && window.layout_managed)
-                    .and_then(|result| return result.get(&id))
+                    .and_then(|result| return result.rects.get(&id))
                 {
                     Some(rect) => from_layout_rect(*rect),
                     None => Self::work_area(state, output).unwrap_or(area),
@@ -2129,7 +2180,7 @@ impl LayoutManager {
             } else if let Some(rect) = script_result
                 .as_ref()
                 .filter(|_| return window.layout_managed)
-                .and_then(|result| return result.get(&id))
+                .and_then(|result| return result.rects.get(&id))
             {
                 from_layout_rect(*rect)
             } else if window.is_tiled() {
@@ -2315,6 +2366,12 @@ impl LayoutManager {
             },
             workspace: input.workspace,
             windows: context_windows,
+            window_order: self
+                .outputs
+                .get(output)
+                .and_then(|layout| return layout.workspaces.get(input.workspace.index - 1))
+                .map(|workspace| return workspace.tiled.clone())
+                .unwrap_or_default(),
             floating: input
                 .floating
                 .iter()
@@ -2674,7 +2731,10 @@ impl LayoutManager {
                 .layout
                 .windows
                 .iter()
-                .filter(|(_, window)| return window.minimized)
+                .filter(|(_, window)| {
+                    return window.minimized
+                        || window.fullscreen == Some(FullscreenMode::Fullscreen);
+                })
                 .map(|(id, _)| return *id)
                 .collect::<HashSet<_>>();
             let result = (|| -> Result<(), String> {
@@ -5491,6 +5551,7 @@ mod tests {
     mod floating;
     mod incremental;
     mod regression;
+    mod scrolling;
     mod titlebar;
     mod window_size;
 

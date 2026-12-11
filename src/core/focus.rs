@@ -22,10 +22,9 @@ pub fn focused_window_root(state: &State) -> Option<WlSurface> {
     if !root.alive() {
         return None;
     }
-    // `window_for_root` still finds minimized windows (they stay managed), but
-    // they are not on screen and must not hold the keyboard.
+    // Hidden windows stay managed but must not hold the keyboard.
     let managed = state.core.layout.by_root(root)?;
-    if managed.minimized {
+    if managed.minimized || managed.layout_hidden {
         return None;
     }
     return Some(root.clone());
