@@ -120,5 +120,6 @@ pub(crate) fn layout_entry() -> LayoutWindow {
         },
         min_size: (0, 0),
         max_size: (0, 0),
+        maximized: false,
     };
 }

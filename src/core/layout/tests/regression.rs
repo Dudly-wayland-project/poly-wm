@@ -293,6 +293,7 @@ fn a_script_named_columns_keeps_arrange_insert_and_action_contexts() {
         rect: to_layout_rect(area(0, 0, 100, 100)),
         min_size: (0, 0),
         max_size: (0, 0),
+        maximized: false,
     };
     assert_eq!(
         LayoutManager::insert_position(&state, &output, &entry),

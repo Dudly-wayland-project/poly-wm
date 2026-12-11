@@ -919,6 +919,14 @@ pub struct LayoutInfo {
     pub kind: poly_ipc::LayoutKind,
     /// Whether the layout also positions fullscreen windows.
     pub handles_fullscreen: bool,
+    /// Whether the layout also positions maximized windows.
+    ///
+    /// With this set, a maximized window is placed by `arrange` instead of
+    /// being stretched over the whole work area. A scrolling layout uses it to
+    /// make maximize mean "this column fills the viewport" while the window
+    /// stays in the layout (niri's and Umbriel's behaviour), keeping the gap
+    /// and the border.
+    pub handles_maximize: bool,
     /// Key bindings that only apply while a workspace uses this layout.
     ///
     /// Their actions are [`poly_ipc::Action::LayoutAction`] values, already

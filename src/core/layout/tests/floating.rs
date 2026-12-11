@@ -688,3 +688,34 @@ fn minimizing_interrupts_grabs_without_stale_events_overwriting_free_geometry() 
         assert_eq!(target(&state, ids[0]), saved);
     }
 }
+
+#[test]
+fn a_maximize_handling_layout_keeps_the_window_in_its_column() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 2);
+    // A layout that positions maximized windows itself: room for two columns
+    // side by side, and the focused one widens to the viewport when maximized.
+    let source = r#"layout("scrolling", {
+        handles_maximize: true,
+        arrange(ctx) {
+            const area = ctx.output.work_area;
+            const result = {};
+            ctx.windows.forEach((window, index) => {
+                const w = window.maximized ? area.w : Math.floor(area.w / 2);
+                result[window.id] = { x: area.x + index * (Math.floor(area.w / 2) + ctx.gap), y: area.y, w, h: area.h };
+            });
+            return result;
+        },
+    });"#;
+    let output = select(&mut state, source, "scrolling");
+    LayoutManager::focus_window_id(&mut state, ids[0]);
+    assert!(LayoutManager::set_maximized(&mut state, ids[0], true));
+    let managed = &state.core.layout.windows[&ids[0]];
+    // `ctx.output.work_area` is the work area already inset by `ctx.gap`, which
+    // is what the layout widened the column to.
+    let area = LayoutManager::layout_area(&state, &output).unwrap();
+    // The layout placed it at the full work-area width, at the first column's
+    // origin: it stayed in the layout rather than being raised out of it.
+    assert_eq!(managed.target_rect, area);
+    assert!(managed.is_tiled());
+}

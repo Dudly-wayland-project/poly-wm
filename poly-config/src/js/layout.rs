@@ -67,6 +67,12 @@ pub struct LayoutWindow {
     pub min_size: (i32, i32),
     /// Client maximum size (`0` means unconstrained).
     pub max_size: (i32, i32),
+    /// Whether the compositor currently has this window maximized.
+    ///
+    /// A layout that declares `handles_maximize` decides how that shows: a
+    /// scrolling layout widens the column to the viewport. Other layouts ignore
+    /// it, and the compositor stretches the window over the work area instead.
+    pub maximized: bool,
 }
 
 /// The output part of `ctx.output`.
@@ -132,6 +138,23 @@ pub struct LayoutEffects {
     pub switch_workspace: Option<usize>,
     /// Ask for another `arrange` call even if nothing else changed.
     pub relayout: bool,
+    /// Change the maximized state of the focused window.
+    ///
+    /// The layout applies it to the compositor state (`window.maximized`), so a
+    /// later `arrange` sees the new value and the title-bar button stays in
+    /// sync.
+    pub maximize: Option<MaximizeEffect>,
+}
+
+/// What a layout action asked for the focused window's maximized state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaximizeEffect {
+    /// Maximize it.
+    Set,
+    /// Restore it.
+    Clear,
+    /// Flip it.
+    Toggle,
 }
 
 /// A layout failed and the caller should keep the previous geometry or use the
@@ -155,6 +178,7 @@ struct Program {
     name: String,
     kind: LayoutKind,
     handles_fullscreen: bool,
+    handles_maximize: bool,
     arrange: Persistent<Function<'static>>,
     /// `actions.<name> = ctx => …`.
     actions: HashMap<String, Persistent<Function<'static>>>,
@@ -299,6 +323,15 @@ impl LayoutPrograms {
             .iter()
             .find(|program| return program.name == name)
             .is_some_and(|program| return program.handles_fullscreen);
+    }
+
+    /// Whether a layout positions maximized windows itself.
+    pub fn handles_maximize(&self, name: &str) -> bool {
+        return self
+            .programs
+            .iter()
+            .find(|program| return program.name == name)
+            .is_some_and(|program| return program.handles_maximize);
     }
 
     /// Whether a layout called `ctx.relayout()` since the last check.
@@ -605,6 +638,7 @@ fn parse_program<'js>(
     let mut setup = None;
     let mut kind = LayoutKind::Tiling;
     let mut handles_fullscreen = false;
+    let mut handles_maximize = false;
     let mut actions = HashMap::new();
     let mut keybinds = Vec::new();
     let mut insert = None;
@@ -620,6 +654,7 @@ fn parse_program<'js>(
                 "kind",
                 "setup",
                 "handles_fullscreen",
+                "handles_maximize",
                 "actions",
                 "keybinds",
                 "insert",
@@ -664,6 +699,10 @@ fn parse_program<'js>(
             .ok()
             .flatten()
             .unwrap_or_default();
+        handles_maximize = boolean_field(ctx, object, "handles_maximize", path, errors)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         actions = parse_actions(ctx, object, path, errors);
         keybinds = parse_layout_keybinds(ctx, object, path, &actions, errors);
         arrange
@@ -705,12 +744,14 @@ fn parse_program<'js>(
         name: name.to_owned(),
         kind,
         handles_fullscreen,
+        handles_maximize,
         keybinds,
     };
     let program = Program {
         name: name.to_owned(),
         kind,
         handles_fullscreen,
+        handles_maximize,
         arrange: Persistent::save(ctx, arrange),
         actions: actions
             .into_iter()
@@ -1113,6 +1154,29 @@ fn parse_effects<'js>(ctx: &Ctx<'js>, value: JsValue<'js>) -> Result<LayoutEffec
         effects.relayout = value;
     }
 
+    let maximize = effect_field(ctx, object, "maximize")?;
+    if !maximize.is_undefined() && !maximize.is_null() {
+        let kind = maximize.type_name();
+        if let Some(value) = maximize.as_bool() {
+            effects.maximize = Some(if value {
+                MaximizeEffect::Set
+            } else {
+                MaximizeEffect::Clear
+            });
+        } else if maximize
+            .as_string()
+            .and_then(|value| return value.to_string().ok())
+            .as_deref()
+            == Some("toggle")
+        {
+            effects.maximize = Some(MaximizeEffect::Toggle);
+        } else {
+            return Err(LayoutError {
+                message: format!("effect `maximize` must be true, false or \"toggle\", got {kind}"),
+            });
+        }
+    }
+
     return Ok(effects);
 }
 
@@ -1170,6 +1234,7 @@ fn build_window<'js>(ctx: &Ctx<'js>, window: &LayoutWindow) -> Result<Object<'js
         set(ctx, &entry, "title", title.as_str())?;
     }
     set(ctx, &entry, "focused", window.focused)?;
+    set(ctx, &entry, "maximized", window.maximized)?;
     set(ctx, &entry, "x", window.rect.x)?;
     set(ctx, &entry, "y", window.rect.y)?;
     set(ctx, &entry, "w", window.rect.w)?;
@@ -1421,6 +1486,7 @@ mod tests {
                 },
                 min_size: (0, 0),
                 max_size: (0, 0),
+                maximized: false,
             },
             LayoutWindow {
                 id: 4,
@@ -1435,6 +1501,7 @@ mod tests {
                 },
                 min_size: (0, 0),
                 max_size: (0, 0),
+                maximized: false,
             },
         ];
         context.focused = Some(3);
@@ -1579,6 +1646,60 @@ mod tests {
         assert!(!programs.handles_fullscreen("plain"));
         assert!(programs.has("plain"));
         assert_eq!(programs.names().collect::<Vec<_>>(), ["covers", "plain"]);
+    }
+
+    #[test]
+    fn handles_maximize_is_reported() {
+        let (_config, result) = expect_config(
+            "arrange-maximize",
+            r#"
+            layout("scrolling", { arrange: ctx => ({}), handles_maximize: true });
+            layout("plain", ctx => ({}));
+            "#,
+        );
+        let programs = programs(&result);
+        assert!(programs.handles_maximize("scrolling"));
+        assert!(!programs.handles_maximize("plain"));
+    }
+
+    #[test]
+    fn maximize_effect_takes_booleans_and_toggle() {
+        let (_config, result) = expect_config(
+            "maximize-effect",
+            r#"
+            layout("over", {
+                arrange: ctx => ({}),
+                actions: {
+                    on: ctx => ({ maximize: true }),
+                    off: ctx => ({ maximize: false }),
+                    flip: ctx => ({ maximize: "toggle" }),
+                },
+            });
+            "#,
+        );
+        let programs = programs(&result);
+        let context = layout_context();
+        assert_eq!(
+            programs
+                .invoke_action("over", "on", &context, &[])
+                .unwrap()
+                .maximize,
+            Some(MaximizeEffect::Set)
+        );
+        assert_eq!(
+            programs
+                .invoke_action("over", "off", &context, &[])
+                .unwrap()
+                .maximize,
+            Some(MaximizeEffect::Clear)
+        );
+        assert_eq!(
+            programs
+                .invoke_action("over", "flip", &context, &[])
+                .unwrap()
+                .maximize,
+            Some(MaximizeEffect::Toggle)
+        );
     }
 
     #[test]

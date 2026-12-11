@@ -23,18 +23,19 @@ function stateFor(ctx) {
   const all = ctx.state.workspaces || (ctx.state.workspaces = {});
   let state = all[ctx.workspace.id];
   if (!state) {
-    state = { offset: 0, widths: {}, maximized: {} };
+    state = { offset: 0, widths: {} };
     all[ctx.workspace.id] = state;
   }
-  state.maximized = state.maximized || {};
   return state;
 }
 
 // Maximize (niri's `maximize-column`): the column fills the working area but
-// stays in the scrolling layout, so gaps and borders remain. The stored width
-// is untouched, so unmaximizing restores the exact previous width.
-function isMaximized(state, id) {
-  return state.maximized[id] === true;
+// stays in the scrolling layout, so gaps and borders remain. `window.maximized`
+// is the compositor's state, so the title-bar button, the `toggle-maximized`
+// action and `Mod+M` below all move it. The stored width is untouched, so
+// unmaximizing restores the exact previous width.
+function isMaximized(window) {
+  return window.maximized === true;
 }
 
 // Columns in content coordinates, before the viewport offset. Returns the
@@ -48,8 +49,10 @@ function measure(ctx, state) {
     width = Math.max(MIN_COLUMN_WIDTH, Math.min(width, area.w));
     state.widths[window.id] = width;
     // Maximizing only changes the presented width; `state.widths` keeps the
-    // width to restore. Height already spans the working area.
-    const shown = isMaximized(state, window.id) ? area.w : width;
+    // width to restore. Height already spans the working area, and `area` is
+    // already inset by `ctx.gap`, so a maximized column keeps the gap on both
+    // sides instead of bleeding to the screen edge.
+    const shown = isMaximized(window) ? area.w : width;
     columns.push({ id: window.id, left: total, width: shown });
     total += shown + ctx.gap;
   }
@@ -69,11 +72,6 @@ function prune(state, ctx) {
   for (const id of Object.keys(state.widths)) {
     if (!present.has(Number(id))) {
       delete state.widths[id];
-    }
-  }
-  for (const id of Object.keys(state.maximized)) {
-    if (!present.has(Number(id))) {
-      delete state.maximized[id];
     }
   }
 }
@@ -117,35 +115,28 @@ function moveColumn(ctx, state, delta) {
 }
 
 function resizeColumn(ctx, state, delta) {
-  let { columns } = measure(ctx, state);
-  const index = columnIndex(columns, ctx.focused);
-  if (index < 0) {
-    return null;
-  }
-  // Like niri: changing the width cancels maximization and resizes from the
-  // stored width.
-  if (isMaximized(state, ctx.focused)) {
-    delete state.maximized[ctx.focused];
-    columns = measure(ctx, state).columns;
-  }
-  const width = columns[index].width + delta;
-  state.widths[ctx.focused] = clamp(width, MIN_COLUMN_WIDTH, ctx.output.work_area.w);
-  return { relayout: true };
-}
-
-// Toggle `maximize-column` for the focused column.
-function toggleMaximize(ctx, state) {
   const { columns } = measure(ctx, state);
   const index = columnIndex(columns, ctx.focused);
   if (index < 0) {
     return null;
   }
-  if (isMaximized(state, ctx.focused)) {
-    delete state.maximized[ctx.focused];
-  } else {
-    state.maximized[ctx.focused] = true;
+  const width = columns[index].width + delta;
+  state.widths[ctx.focused] = clamp(width, MIN_COLUMN_WIDTH, ctx.output.work_area.w);
+  // Like niri: changing the width restores a maximized column, and the resize
+  // applies to the stored width so the new width is visible immediately.
+  const maximized = (ctx.windows.find((window) => window.id === ctx.focused) || {}).maximized;
+  return maximized ? { maximize: false, relayout: true } : { relayout: true };
+}
+
+// Toggle `maximize-column` for the focused column. `maximize: "toggle"`
+// changes the compositor's `window.maximized`, the same state the title-bar
+// button and the `toggle-maximized` action use, so all three agree.
+function toggleMaximize(ctx) {
+  const index = columnIndex(measure(ctx, stateFor(ctx)).columns, ctx.focused);
+  if (index < 0) {
+    return null;
   }
-  return { relayout: true };
+  return { maximize: "toggle" };
 }
 
 function centerColumn(ctx, state) {
@@ -179,6 +170,12 @@ bind("Alt+Q", "close-window");
 bind("Alt+Return", { spawn: ["foot"] });
 
 layout("scrolling", {
+  // The column widens to the viewport instead of the window being stretched
+  // over the work area, so maximize keeps this layout's gap and border
+  // (niri's and Umbriel's behaviour). Without this flag the compositor would
+  // move the maximized window out of the column.
+  handles_maximize: true,
+
   arrange(ctx) {
     const state = stateFor(ctx);
     prune(state, ctx);
@@ -244,7 +241,7 @@ layout("scrolling", {
     },
 
     "maximize-column"(ctx) {
-      return toggleMaximize(ctx, stateFor(ctx));
+      return toggleMaximize(ctx);
     },
   },
 

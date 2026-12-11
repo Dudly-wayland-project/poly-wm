@@ -1033,6 +1033,7 @@ layout("dwindle", {
 | `kind` | Optional layout category: `"tiling"` (the default) or `"floating"`. Function shorthand is always tiling. |
 | `setup` | Optional. Called once when the configuration loads, with the same `ctx` (without windows). |
 | `handles_fullscreen` | When true, the layout also positions compositor-managed fullscreen windows. Otherwise fullscreen windows fill their output. |
+| `handles_maximize` | When true, the layout also positions maximized windows. Otherwise a maximized window is stretched over the work area. A scrolling layout uses it so maximize widens the column to the viewport and the window keeps the gap and the border. |
 | `actions` | Optional. Object of `name(ctx, args) { … }`, described below. |
 | `keybinds` | Optional. Bindings that only apply while a workspace uses this layout. |
 | `insert` | Optional. Hook deciding where a newly mapped layout participant goes. |
@@ -1167,6 +1168,7 @@ The supported effects are:
 | `order` | Complete new order of the visible layout participant ids. It must be a permutation of the current ids; membership is owned by the compositor and minimized windows retain their slots. |
 | `switch_workspace` | 1-based workspace number on the action's output to switch to. |
 | `relayout` | `true` asks for another `arrange` call for the action's workspace even when no other effect changed. Use `ctx.relayout()` when shared state requires a global arrangement. |
+| `maximize` | Maximized state of the action's focused window: `true`, `false`, or `"toggle"`. It changes the compositor's `window.maximized`, the same state as `toggle-maximized` and the title-bar button, so the next `arrange` sees it. |
 
 Unknown fields are ignored, so a layout can keep bookkeeping in the same object.
 Returning nothing is allowed.
@@ -1220,6 +1222,7 @@ Each entry in `ctx.windows` has:
 | `x`, `y`, `w`, `h` | Current geometry for tiling; saved floating geometry for floating layouts, including after returning from tiling. |
 | `geometry` | The same geometry as `{ x, y, w, h }`. |
 | `min_size`, `max_size` | Client size constraints as `{ w, h }`; `0` means unconstrained. |
+| `maximized` | Whether the compositor currently has the window maximized. Only meaningful when the layout sets `handles_maximize`. |
 
 ### Layout helpers
 

@@ -1318,6 +1318,27 @@ impl LayoutManager {
             .is_some_and(|programs| return programs.handles_fullscreen(name));
     }
 
+    fn handles_maximize(&self, name: &str) -> bool {
+        return self
+            .programs
+            .as_ref()
+            .is_some_and(|programs| return programs.handles_maximize(name));
+    }
+
+    /// Whether the layout of `id`'s workspace positions maximized windows.
+    fn layout_handles_maximize(state: &State, id: u64) -> bool {
+        let Some((output, workspace)) = state.core.layout.workspace_of(id) else {
+            return false;
+        };
+        let Some(layout) = state.core.layout.outputs.get(&output) else {
+            return false;
+        };
+        let Some(entry) = layout.workspaces.get(workspace) else {
+            return false;
+        };
+        return state.core.layout.handles_maximize(&entry.layout);
+    }
+
     fn ensure_output(&mut self, output: &smithay::output::Output) {
         if self.outputs.contains_key(output) {
             return;
@@ -1444,6 +1465,7 @@ impl LayoutManager {
                 rect: to_layout_rect(seed),
                 min_size,
                 max_size,
+                maximized: false,
             };
             Self::insert_position(state, &output, &entry)
         };
@@ -1572,6 +1594,7 @@ impl LayoutManager {
                     rect: to_layout_rect(initial),
                     min_size,
                     max_size,
+                    maximized: false,
                 };
                 return Self::insert_position(state, output, &entry);
             })
@@ -2050,6 +2073,11 @@ impl LayoutManager {
 
         let handles_fullscreen =
             state.core.layout.handles_fullscreen(layout_name) && script_result.is_some();
+        // A layout that handles maximize places the window itself (a scrolling
+        // layout makes the column fill the viewport, keeping the gap and the
+        // border) instead of the work-area stretch below.
+        let handles_maximize =
+            state.core.layout.handles_maximize(layout_name) && script_result.is_some();
         if let Some(result) = script_result
             .as_ref()
             .filter(|_| return kind == LayoutKind::Tiling)
@@ -2090,7 +2118,14 @@ impl LayoutManager {
                     _ => output_rect,
                 }
             } else if window.maximized {
-                Self::work_area(state, output).unwrap_or(area)
+                match script_result
+                    .as_ref()
+                    .filter(|_| return handles_maximize && window.layout_managed)
+                    .and_then(|result| return result.get(&id))
+                {
+                    Some(rect) => from_layout_rect(*rect),
+                    None => Self::work_area(state, output).unwrap_or(area),
+                }
             } else if let Some(rect) = script_result
                 .as_ref()
                 .filter(|_| return window.layout_managed)
@@ -2265,6 +2300,7 @@ impl LayoutManager {
                 ),
                 min_size,
                 max_size,
+                maximized: window.maximized,
             });
         }
 
@@ -2399,7 +2435,12 @@ impl LayoutManager {
         managed.drop_preview = None;
         managed.animation = None;
         let window = managed.window.clone();
-        if maximized {
+        // A layout that positions maximized windows keeps them in its own
+        // stack (a scrolling layout widens the column to the viewport). Raising
+        // the window out of that stack would draw it over its neighbours, so
+        // only the compositor-managed maximize raises it.
+        let layout_owns = Self::layout_handles_maximize(state, id);
+        if maximized && !layout_owns {
             Self::raise_floating(state, &window);
         }
         state.core.layout.invalidate_window(id);
@@ -2659,6 +2700,39 @@ impl LayoutManager {
         }
 
         let mut relaid_out = false;
+        if let Some(request) = effects.maximize {
+            let target = state
+                .core
+                .layout
+                .outputs
+                .get(output)
+                .and_then(|layout| return layout.workspaces.get(index))
+                .and_then(|workspace| return workspace.focus);
+            if let Some(id) = target {
+                let current = state
+                    .core
+                    .layout
+                    .windows
+                    .get(&id)
+                    .is_some_and(|managed| return managed.maximized);
+                let want = match request {
+                    poly_config::MaximizeEffect::Set => true,
+                    poly_config::MaximizeEffect::Clear => false,
+                    poly_config::MaximizeEffect::Toggle => !current,
+                };
+                if want != current && Self::set_maximized(state, id, want) {
+                    // `set_maximized` already relaid out the window's
+                    // workspace, so the tail must not do it again.
+                    changed = true;
+                    relaid_out = true;
+                }
+            } else {
+                warn!(
+                    "layout action asked to maximize, but workspace {index} of {} has no focused window",
+                    output.name()
+                );
+            }
+        }
         if let Some(id) = effects.focus {
             let belongs =
                 state
