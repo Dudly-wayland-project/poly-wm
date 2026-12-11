@@ -136,7 +136,13 @@ pub struct BlurOptions {
     pub offset: f64,
 }
 
-/// The intermediate texture chain of one blurred window.
+/// The intermediate texture chain of one blurred backdrop.
+///
+/// Structurally the niri `Blur` (`src/render_helpers/blur.rs`): a texture vector
+/// that is prepared once for a given source size and pass count, then rendered
+/// into. Keeping preparation separate from the GL work means a resize is
+/// detected and fixed before any pass runs, and an unchanged chain is not
+/// re-created for every capture of the same frame.
 #[derive(Debug)]
 struct BlurChain {
     context_id: ContextId<GlesTexture>,
@@ -145,18 +151,22 @@ struct BlurChain {
 }
 
 impl BlurChain {
+    /// Resize the chain for `source` and `passes`, creating only missing textures.
+    ///
+    /// Modelled on niri's `prepare_textures`: the output texture is re-created
+    /// when the source size changed or when it still has a reference outside
+    /// this chain (another frame sampling it), and only the textures that do
+    /// not exist yet are allocated.
     fn ensure(
         &mut self,
         create: impl FnMut(Size<i32, Buffer>) -> Result<GlesTexture, GlesError>,
         source: &GlesTexture,
         passes: usize,
     ) -> Result<(), GlesError> {
-        if self
-            .textures
-            .first()
-            .is_some_and(|output| return output.size() != source.size())
-        {
-            self.textures.clear();
+        if let Some(output) = self.textures.first_mut() {
+            if output.size() != source.size() || !output.is_unique_reference() {
+                self.textures.clear();
+            }
         }
         // Create any missing textures (largest to smallest). The first texture
         // has the source size, every following one half of its predecessor.
@@ -172,6 +182,19 @@ impl BlurChain {
         }
         self.textures.truncate(passes + 1);
         return Ok(());
+    }
+
+    /// Whether the chain is ready for exactly this source and pass count.
+    fn is_ready(&mut self, source: &GlesTexture, passes: usize) -> bool {
+        return self.textures.len() == passes + 1
+            && self
+                .textures
+                .first_mut()
+                .is_some_and(|output| return output.size() == source.size())
+            && self
+                .textures
+                .first_mut()
+                .is_some_and(|output| return output.is_unique_reference());
     }
 }
 
@@ -265,7 +288,10 @@ fn capture_region(
         gl.DeleteFramebuffers(1, &fbo as *const _);
     })?;
 
-    // Run the Kawase passes.
+    // Run the Kawase passes. Preparation and rendering are separate, like
+    // niri's `Blur`: the chain is sized first (only allocating what is
+    // missing), then `render` refuses to run against a chain that does not
+    // match, so a stale size can never reach the passes.
     let mut guard = frame.renderer();
     let renderer: &mut GlesRenderer = guard.as_mut();
     let passes = options.passes.clamp(1, 16) as usize;
@@ -283,13 +309,7 @@ fn capture_region(
             passes,
         )
         .and_then(|()| {
-            return render_passes(
-                renderer,
-                program,
-                &mut chain.textures,
-                &framebuffer,
-                options,
-            );
+            return render_passes(renderer, program, chain, &framebuffer, options);
         });
     drop(guard);
 
@@ -631,15 +651,25 @@ impl BlurElement {
     }
 }
 
-/// Run the dual Kawase down/up passes into `textures` and return the biggest
-/// one.
+/// Run the dual Kawase down/up passes into `chain` and return the biggest
+/// texture.
 fn render_passes(
     renderer: &mut GlesRenderer,
     program: &BlurProgram,
-    textures: &mut [GlesTexture],
+    chain: &mut BlurChain,
     source: &GlesTexture,
     options: BlurOptions,
 ) -> Result<GlesTexture, GlesError> {
+    let passes = options.passes.clamp(1, 16) as usize;
+    // niri's `render` guard: a chain that is not the one `prepare_textures`
+    // just sized would read or write the wrong texture. Refuse rather than
+    // render into it. Smithay's `GlesError` has no generic-cast variant, so
+    // this reuses the framebuffer error, which is what a mismatched chain
+    // would actually produce.
+    if !chain.is_ready(source, passes) {
+        return Err(GlesError::FramebufferBindingError);
+    }
+    let textures = &mut chain.textures;
     let offset = options.offset as f32;
     let program = program.0.clone();
     renderer.with_context(|gl| unsafe {
