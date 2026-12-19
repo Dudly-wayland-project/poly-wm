@@ -372,6 +372,24 @@ Each category accepts `duration` (milliseconds, 0-10000) and `curve`. Supported
 curves are `"linear"`, `"ease-out-quad"`, `"ease-out-cubic"` and
 `"ease-out-expo"`. A duration of 0 disables that category.
 
+Moving and resizing animate independently: a reflow that changes only one axis
+starts or retargets that axis and leaves an already-running animation on the
+other axis at its current phase.
+
+Each output has its own animation frame clock. During one event-loop turn the
+compositor freezes one sampling instant per output and uses it for layout ticks,
+Space sync, hit testing and scene building, so elements of one frame are
+projected at the same time. The instant is the output's next presentation on
+its refresh grid (or the current time under VRR), so consecutive frames advance
+by one refresh interval instead of the event loop's wakeup jitter. The same
+frozen instant drives shader `u_time`, cursor-theme animation and Toast slides.
+Wall-clock timers — Toast expiry, resize end timeouts, transaction deadlines,
+the animation watchdog and metrics — stay on the real clock.
+
+Placements that do not animate (no running window animation, workspace slide or
+open animation) are reused across frames; an animated placement is only reused
+for the exact instant it was sampled at.
+
 ### `general.border`
 
 ```js

@@ -25,13 +25,40 @@ pub(super) fn sync_space(state: &mut State) -> usize {
     return sync_space_at(state, Instant::now());
 }
 
-/// [`sync_space_at`] that reuses the placements remembered at `now`.
-///
-/// Used right after a tick or relayout already ran `windows_on_output` for the
-/// same time; the renderer's scene build then reuses the cache again, so one
-/// frame pays for the placement once.
+/// [`sync_space`] at an explicit time, reusing the placements remembered at
+/// `now`. Kept for layout tests that drive animation and Space sync by hand.
+#[allow(dead_code)]
 pub(super) fn sync_space_at_remembered(state: &mut State, now: Instant) -> usize {
-    return sync_space_inner(state, now);
+    return sync_space_inner(state, &[], Some(now));
+}
+
+/// The animation sampling time of `output` for this sync.
+///
+/// When the caller supplies explicit per-output times (layout tick and
+/// relayout do), use them; otherwise fall back to the stored latest frame time
+/// for that output, or to the explicit `default` clock in tests.
+fn sync_now(
+    state: &State,
+    output: &smithay::output::Output,
+    nows: &[(smithay::output::Output, Instant)],
+    default: Option<Instant>,
+) -> Instant {
+    if let Some((_, now)) = nows.iter().find(|(entry, _)| return entry == output) {
+        return *now;
+    }
+    match default {
+        Some(default) => default,
+        None => state.core.output_animation_time(output),
+    }
+}
+
+/// Sync Space using one sampling instant per output.
+pub(super) fn sync_space_for_outputs(
+    state: &mut State,
+    nows: &[(smithay::output::Output, Instant)],
+) -> usize {
+    let default = nows.first().map(|(_, now)| return *now);
+    return sync_space_inner(state, nows, default);
 }
 
 /// Remember what a layout tick or relayout already computed for `output`.
@@ -42,8 +69,14 @@ pub(super) fn sync_space_at_remembered(state: &mut State, now: Instant) -> usize
 /// per frame instead of twice.
 #[derive(Clone, Debug)]
 pub(super) struct PlacementCache {
+    /// Layout generation the list was projected from.
+    pub(super) generation: u64,
     /// The scene time the list was projected at.
     pub(super) now: Instant,
+    /// Whether any window in the list depends on the sampling instant (a
+    /// workspace slide, an open animation or a geometry animation). A static
+    /// list can be reused at any time.
+    pub(super) animated: bool,
     /// Managed windows in draw order, as produced by `windows_on_output`.
     pub(super) placed: Vec<PlacedSnapshot>,
 }
@@ -62,11 +95,23 @@ pub(super) fn remember(state: &mut State, output: &smithay::output::Output, now:
     let Some(area) = state.core.space.output_geometry(output) else {
         return;
     };
+    let generation = state.core.layout.placement_generation;
     let view = state.core.layout.view(output, area, now);
-    let placed = state
+    let switching = state
         .core
         .layout
-        .windows_on_output(output, &view, now, &state.core.space)
+        .outputs
+        .get(output)
+        .is_some_and(|layout| return layout.is_switching(now));
+    let windows = state
+        .core
+        .layout
+        .windows_on_output(output, &view, now, &state.core.space);
+    let animated = switching
+        || windows.iter().any(|placed| {
+            return placed.managed.rect_animated() || placed.managed.open_animation.is_some();
+        });
+    let placed = windows
         .into_iter()
         .map(|placed| {
             return PlacedSnapshot {
@@ -76,17 +121,21 @@ pub(super) fn remember(state: &mut State, output: &smithay::output::Output, now:
             };
         })
         .collect();
-    state
-        .core
-        .layout
-        .placement_cache
-        .insert(output.clone(), PlacementCache { now, placed });
+    state.core.layout.placement_cache.insert(
+        output.clone(),
+        PlacementCache {
+            generation,
+            now,
+            animated,
+            placed,
+        },
+    );
 }
 
 /// Refresh the remembered placement of every output at `now`.
 ///
-/// Called by a layout tick or relayout before the renderer builds its scene, so
-/// the scene and the following Space sync agree on the rectangles.
+/// Used by layout tests that drive tick/render timing by hand.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn remember_placements(state: &mut State, now: Instant) {
     let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
     for output in &outputs {
@@ -100,32 +149,47 @@ pub(super) fn remember_placements(state: &mut State, now: Instant) {
         .retain(|output, _| return outputs.contains(output));
 }
 
-fn placements(state: &mut State, now: Instant) -> Vec<(u64, Point<i32, Logical>)> {
+fn placements(
+    state: &mut State,
+    nows: &[(smithay::output::Output, Instant)],
+    default: Option<Instant>,
+) -> Vec<(u64, Point<i32, Logical>)> {
     let mut tiled = Vec::new();
     let mut floating = Vec::new();
     let mut fullscreen = Vec::new();
     let outputs = state.core.space.outputs().cloned().collect::<Vec<_>>();
     for output in outputs {
-        // A cached list computed at exactly this time cannot be stale: nothing
-        // between the layout tick that stored it and this sync changed the
-        // layout without going through another tick (which would refresh it).
+        let now = sync_now(state, &output, nows, default);
+        // A cached list is only stale when the layout changed after it was
+        // remembered, or when a placement is animated and was sampled at a
+        // different instant. Static layouts therefore reuse the same list on
+        // every frame without recomputing `windows_on_output`.
         let cached = state
             .core
             .layout
             .placement_cache
             .get(&output)
-            .filter(|cache| return cache.now == now)
-            .map(|cache| return cache.placed.clone());
+            .filter(|cache| {
+                return cache.generation == state.core.layout.placement_generation
+                    && (!cache.animated || cache.now == now);
+            })
+            .map(|cache| {
+                return cache
+                    .placed
+                    .iter()
+                    .map(|snapshot| return (snapshot.id, snapshot.rect))
+                    .collect::<Vec<_>>();
+            });
         let placed = match cached {
             Some(placed) => placed
                 .into_iter()
-                .filter_map(|snapshot| {
+                .filter_map(|(id, rect)| {
                     return state
                         .core
                         .layout
                         .windows
-                        .get(&snapshot.id)
-                        .map(|managed| return (managed, snapshot.rect));
+                        .get(&id)
+                        .map(|managed| return (managed, rect));
                 })
                 .collect::<Vec<_>>(),
             None => {
@@ -159,16 +223,17 @@ fn placements(state: &mut State, now: Instant) -> Vec<(u64, Point<i32, Logical>)
     tiled.retain(|(id, _)| return known.insert(*id));
     // Windows without an output/list still need a mapping. A stable fallback
     // order prevents HashMap iteration changes from causing spurious raises.
-    let mut fallback = state
-        .core
-        .layout
-        .windows
-        .values()
-        .filter(|window| {
-            return !window.minimized && !window.layout_hidden && !known.contains(&window.id);
-        })
-        .map(|window| return (window.id, window.content_rect(window.rect_at(now)).loc))
-        .collect::<Vec<_>>();
+    let mut fallback = Vec::new();
+    for window in state.core.layout.windows.values() {
+        if window.minimized || window.layout_hidden || known.contains(&window.id) {
+            continue;
+        }
+        let now = match &window.output {
+            Some(output) => sync_now(state, output, nows, default),
+            None => default.unwrap_or_else(Instant::now),
+        };
+        fallback.push((window.id, window.content_rect(window.rect_at(now)).loc));
+    }
     fallback.sort_unstable_by_key(|(id, _)| return *id);
     tiled.extend(fallback);
     return tiled;
@@ -223,11 +288,15 @@ pub(super) fn remember_bounds(state: &mut State, id: u64, location: Point<i32, L
 /// The explicit clock keeps animation and workspace-slide regressions exact.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn sync_space_at(state: &mut State, now: Instant) -> usize {
-    return sync_space_inner(state, now);
+    return sync_space_inner(state, &[], Some(now));
 }
 
-fn sync_space_inner(state: &mut State, now: Instant) -> usize {
-    let desired = placements(state, now);
+fn sync_space_inner(
+    state: &mut State,
+    nows: &[(smithay::output::Output, Instant)],
+    default: Option<Instant>,
+) -> usize {
+    let desired = placements(state, nows, default);
     // Every placement was just resolved against the current time, so the
     // bounding boxes are exact for this frame; refresh the moved one
     // (relocations do it too; this covers windows that only gained a size).
@@ -286,6 +355,9 @@ fn sync_space_inner(state: &mut State, now: Instant) -> usize {
             .space_bounds
             .retain(|id, _| return known.contains(id));
         state.core.layout.dirty_space = false;
+        if changes != 0 {
+            state.core.layout.invalidate_placements_after_sync();
+        }
         return changes;
     }
     let mut links = HashMap::with_capacity(known.len());
@@ -405,5 +477,8 @@ fn sync_space_inner(state: &mut State, now: Instant) -> usize {
         .space_bounds
         .retain(|id, _| return known.contains(id));
     state.core.layout.dirty_space = false;
+    if changes != 0 {
+        state.core.layout.invalidate_placements_after_sync();
+    }
     return changes;
 }

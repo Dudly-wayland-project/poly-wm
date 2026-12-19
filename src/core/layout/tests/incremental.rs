@@ -40,10 +40,7 @@ fn target(state: &State, id: u64) -> Rectangle<i32, Logical> {
     return state
         .core
         .layout
-        .pending
-        .as_ref()
-        .and_then(|pending| return pending.targets.get(&id))
-        .copied()
+        .pending_target(id)
         .unwrap_or(state.core.layout.windows[&id].target_rect);
 }
 
@@ -100,7 +97,7 @@ fn layout_switch_arranges_only_its_workspace_and_keeps_other_pending_serials() {
         .as_ref()
         .unwrap()
         .serial;
-    let watcher = state.core.layout.pending.as_ref().unwrap().watcher.clone();
+    let watcher = state.core.layout.pending_watcher_for(ids[1]).unwrap();
     LayoutManager::set_layout_on(&mut state, &output, Some(0), "counted").unwrap();
     for (index, id) in ids.iter().enumerate() {
         assert_eq!(
@@ -118,10 +115,7 @@ fn layout_switch_arranges_only_its_workspace_and_keeps_other_pending_serials() {
     );
     assert!(!watcher.is_completed());
     assert!(state.core.layout.released.is_empty());
-    assert_eq!(
-        state.core.layout.pending.as_ref().unwrap().targets.len(),
-        ids.len()
-    );
+    assert_eq!(state.core.layout.pending_targets().len(), ids.len());
 }
 
 #[test]
@@ -136,16 +130,7 @@ fn native_local_operations_do_not_call_unaffected_scripts() {
     assert_eq!(target(&state, ids[1]), before);
     assert!(LayoutManager::minimize_window(&mut state, ids[0]));
     assert_eq!(target(&state, ids[1]), before);
-    assert!(
-        !state
-            .core
-            .layout
-            .pending
-            .as_ref()
-            .unwrap()
-            .targets
-            .contains_key(&ids[0])
-    );
+    assert!(state.core.layout.pending_target(ids[0]).is_none());
 }
 
 #[test]
@@ -267,16 +252,7 @@ fn removal_and_fullscreen_invalidate_only_the_owning_workspace() {
     LayoutManager::relayout_dirty(&mut state);
     assert_eq!(target(&state, ids[3]).loc.y, 3);
     assert_eq!(target(&state, ids[1]), before);
-    assert!(
-        !state
-            .core
-            .layout
-            .pending
-            .as_ref()
-            .unwrap()
-            .targets
-            .contains_key(&ids[0])
-    );
+    assert!(state.core.layout.pending_target(ids[0]).is_none());
 }
 
 #[test]
@@ -670,7 +646,7 @@ fn cursor_motion_queues_only_the_outputs_under_the_pointer() {
 }
 
 #[test]
-fn remembered_placements_serve_the_renderer_at_the_same_instant() {
+fn remembered_placements_reuse_the_renderer_at_any_instant_when_static() {
     let (_event_loop, mut display, mut state) = headless();
     let (_peers, ids) = map_windows(&mut display, &mut state, 3);
     let output = state.core.space.outputs().next().unwrap().clone();
@@ -699,8 +675,8 @@ fn remembered_placements_serve_the_renderer_at_the_same_instant() {
     assert_eq!(summary(&direct), summary(&reused));
     assert_eq!(reused.len(), ids.len());
 
-    // A list remembered for another instant is not reused: the projection
-    // would be stale, so the call falls back to computing it.
+    // No animation is running at this point, so the placement list is static
+    // and stays valid at a later instant without recomputing it.
     let later = now + Duration::from_millis(16);
     let later_view = state.core.layout.view(&output, area, later);
     let direct =
@@ -708,15 +684,15 @@ fn remembered_placements_serve_the_renderer_at_the_same_instant() {
             .core
             .layout
             .windows_on_output(&output, &later_view, later, &state.core.space);
-    let fresh = state
+    let reused = state
         .core
         .layout
         .placed_windows(&output, &later_view, later, &state.core.space);
-    assert_eq!(summary(&direct), summary(&fresh));
+    assert_eq!(summary(&direct), summary(&reused));
 }
 
 #[test]
-fn remembered_placements_are_reused_only_for_the_same_instant() {
+fn remembered_placements_reuse_static_lists_across_times() {
     let (_event_loop, mut display, mut state) = headless();
     let (_peers, _ids) = map_windows(&mut display, &mut state, 3);
     let now = Instant::now();
@@ -732,20 +708,141 @@ fn remembered_placements_are_reused_only_for_the_same_instant() {
     // A sync at the remembered instant reuses the cache and is a no-op.
     assert_eq!(super::super::space::sync_space_at(&mut state, now), 0);
 
-    // A different instant must not reuse it (the projection would be stale).
-    state.core.layout.placement_cache.clear();
+    // A static placement list stays valid at a different instant; the cache
+    // entry is still consulted rather than discarded.
     let later = now + Duration::from_millis(100);
     assert_eq!(super::super::space::sync_space_at(&mut state, later), 0);
+    assert!(state.core.layout.placement_cache.contains_key(&output));
+}
+
+#[test]
+fn animated_placements_are_not_reused_at_another_instant() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let output = state.core.space.outputs().next().unwrap().clone();
+    let now = Instant::now();
+    let from = state.core.layout.windows[&ids[0]].rect_at(now);
+    state
+        .core
+        .layout
+        .windows
+        .get_mut(&ids[0])
+        .unwrap()
+        .animation = Some(Animation {
+        movement: Some(AxisAnimation {
+            from: from.loc,
+            to: from.loc + Point::from((100, 0)),
+            started: now,
+            spec: poly_config::AnimationSpec {
+                duration: Duration::from_millis(200),
+                curve: poly_config::AnimationCurve::Linear,
+            },
+        }),
+        resize: None,
+    });
+    super::super::space::remember(&mut state, &output, now);
+    let cache = state.core.layout.placement_cache.get(&output).unwrap();
     assert!(
-        !state
+        cache.animated,
+        "a running animation must mark the list animated"
+    );
+
+    // At the remembered instant the renderer reuses the list.
+    let area = state.core.space.output_geometry(&output).unwrap();
+    let view = state.core.layout.view(&output, area, now);
+    let reused = state
+        .core
+        .layout
+        .placed_windows(&output, &view, now, &state.core.space);
+    assert_eq!(reused[0].rect, from);
+
+    // At another instant the stale animated placement must not be served.
+    let later = now + Duration::from_millis(100);
+    let later_view = state.core.layout.view(&output, area, later);
+    let direct =
+        state
             .core
             .layout
-            .placement_cache
-            .get(&output)
-            .is_some_and(|cache| {
-                return cache.now == later;
-            }),
-        "a sync without a remembered list must not pretend it had one"
+            .windows_on_output(&output, &later_view, later, &state.core.space);
+    let fresh = state
+        .core
+        .layout
+        .placed_windows(&output, &later_view, later, &state.core.space);
+    assert_ne!(direct[0].rect, from, "the animation should have advanced");
+    assert_eq!(fresh[0].rect, direct[0].rect);
+    assert_eq!(fresh[0].alpha, direct[0].alpha);
+}
+
+#[test]
+fn pinning_frame_times_freezes_one_instant_per_output() {
+    let (_event_loop, _display, mut state) = headless();
+    let first = state.core.space.outputs().next().unwrap().clone();
+    let second = second_output(&mut state);
+
+    // Put the outputs on different VBlank grids by giving the second a
+    // different refresh rate, so the next presentation time differs.
+    second.change_current_state(
+        Some(smithay::output::Mode {
+            size: (1280, 720).into(),
+            refresh: 30_000,
+        }),
+        None,
+        None,
+        None,
+    );
+    // Establish each output's refresh interval first; changing the interval
+    // clears the VBlank grid, so the presentations must come after it.
+    let _ = state.core.frame_time(&first);
+    let _ = state.core.frame_time(&second);
+    let base = Instant::now();
+    state
+        .core
+        .frame_presented(&first, base - Duration::from_millis(100));
+    state
+        .core
+        .frame_presented(&second, base - Duration::from_millis(100));
+
+    state.core.pin_frame_times();
+    let first_time = state.core.frame_time(&first);
+    let second_time = state.core.frame_time(&second);
+    let first_again = state.core.frame_time(&first);
+    let second_again = state.core.frame_time(&second);
+    assert_eq!(first_time, first_again, "the pinned time must not move");
+    assert_eq!(second_time, second_again, "the pinned time must not move");
+    assert_eq!(
+        state.core.output_animation_time(&first),
+        first_time,
+        "read-only hit testing sees the pinned time"
+    );
+    assert_ne!(
+        first_time, second_time,
+        "multi-output frames keep their own VBlank grid"
+    );
+
+    // After clearing, the latest sample stays readable and the next frame
+    // still uses a consistent stored value.
+    state.core.clear_frame_times();
+    assert_eq!(state.core.output_animation_time(&first), first_time);
+    assert_eq!(state.core.output_animation_time(&second), second_time);
+}
+
+#[test]
+fn shader_time_follows_the_frozen_frame_clock() {
+    let (_event_loop, _display, state) = headless();
+    let frozen = state.core.start_time + Duration::from_millis(500);
+    let later = frozen + Duration::from_millis(16);
+    assert_eq!(state.core.animation_seconds_at(frozen), 0.5);
+    assert_eq!(
+        state.core.animation_duration_at(frozen),
+        Duration::from_millis(500)
+    );
+    assert_eq!(state.core.animation_seconds_at(later), 0.516);
+    // A time before startup saturates at zero rather than underflowing.
+    assert_eq!(
+        state
+            .core
+            .animation_seconds_at(state.core.start_time - Duration::from_secs(1)),
+        0.0
     );
 }
 
@@ -798,12 +895,14 @@ fn animation_drives_only_the_output_that_animates() {
         .get_mut(&ids[0])
         .unwrap()
         .animation = Some(Animation {
-        from,
-        to: Rectangle::new(from.loc + Point::from((100, 0)), from.size),
-        started: now,
-        movement: Some(poly_config::AnimationSpec {
-            duration: Duration::from_millis(200),
-            curve: poly_config::AnimationCurve::Linear,
+        movement: Some(AxisAnimation {
+            from: from.loc,
+            to: from.loc + Point::from((100, 0)),
+            started: now,
+            spec: poly_config::AnimationSpec {
+                duration: Duration::from_millis(200),
+                curve: poly_config::AnimationCurve::Linear,
+            },
         }),
         resize: None,
     });
@@ -818,4 +917,185 @@ fn animation_drives_only_the_output_that_animates() {
         .unwrap_or_else(|err| return err.into_inner()) = animating;
     assert!(state.core.layout.output_animating_now(&first));
     assert!(!state.core.layout.output_animating_now(&second));
+}
+
+#[test]
+fn retargeting_resize_keeps_running_movement_animation() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let id = ids[0];
+    state.core.layout.animations.enable = true;
+    state.core.layout.animations.slowdown = 1.0;
+    state.core.layout.animations.window_movement.duration = Some(200);
+    state.core.layout.animations.window_movement.curve = Some(poly_config::AnimationCurve::Linear);
+    state.core.layout.animations.window_resize.duration = Some(100);
+    state.core.layout.animations.window_resize.curve = Some(poly_config::AnimationCurve::Linear);
+
+    let start = state.core.layout.windows[&id].target_rect;
+    let t0 = Instant::now();
+    let first = Rectangle::new(
+        start.loc + Point::from((200, 0)),
+        Size::from((start.size.w + 200, start.size.h)),
+    );
+    apply_targets(&mut state, HashMap::from([(id, first)]), Some(t0));
+
+    let t1 = t0 + Duration::from_millis(100);
+    let before = state.core.layout.windows[&id].rect_at(t1);
+    assert_eq!(before.loc, Point::from((start.loc.x + 100, start.loc.y)));
+    assert_eq!(before.size, first.size);
+
+    // A reflow that only changes the size retargets the resize axis; the
+    // already-running movement to the same destination keeps its start.
+    let second = Rectangle::new(first.loc, Size::from((first.size.w + 100, first.size.h)));
+    apply_targets(&mut state, HashMap::from([(id, second)]), Some(t1));
+
+    let animation = state
+        .core
+        .layout
+        .windows
+        .get(&id)
+        .unwrap()
+        .animation
+        .as_ref()
+        .expect("still animating");
+    let movement = animation.movement.as_ref().expect("movement preserved");
+    assert_eq!(movement.from, start.loc);
+    assert_eq!(movement.to, second.loc);
+    assert_eq!(movement.started, t0, "movement must not restart");
+    let resize = animation.resize.as_ref().expect("resize retargeted");
+    assert_eq!(resize.from, before.size);
+    assert_eq!(resize.to, second.size);
+    assert_eq!(resize.started, t1);
+
+    let later = t1 + Duration::from_millis(100);
+    let rect = state.core.layout.windows[&id].rect_at(later);
+    assert_eq!(rect.loc, second.loc);
+    assert_eq!(rect.size, second.size);
+}
+
+#[test]
+fn retargeting_movement_keeps_running_resize_animation() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 1);
+    let id = ids[0];
+    state.core.layout.animations.enable = true;
+    state.core.layout.animations.slowdown = 1.0;
+    state.core.layout.animations.window_movement.duration = Some(100);
+    state.core.layout.animations.window_movement.curve = Some(poly_config::AnimationCurve::Linear);
+    state.core.layout.animations.window_resize.duration = Some(200);
+    state.core.layout.animations.window_resize.curve = Some(poly_config::AnimationCurve::Linear);
+
+    let start = state.core.layout.windows[&id].target_rect;
+    let t0 = Instant::now();
+    let first = Rectangle::new(
+        start.loc + Point::from((200, 0)),
+        Size::from((start.size.w + 200, start.size.h)),
+    );
+    apply_targets(&mut state, HashMap::from([(id, first)]), Some(t0));
+
+    let t1 = t0 + Duration::from_millis(100);
+    let before = state.core.layout.windows[&id].rect_at(t1);
+    assert_eq!(before.loc, first.loc);
+    assert_eq!(before.size, Size::from((first.size.w - 100, first.size.h)));
+
+    // A reflow that only moves the target retargets movement from the current
+    // position and leaves the running resize untouched.
+    let second = Rectangle::new(first.loc + Point::from((50, 0)), first.size);
+    apply_targets(&mut state, HashMap::from([(id, second)]), Some(t1));
+
+    let animation = state
+        .core
+        .layout
+        .windows
+        .get(&id)
+        .unwrap()
+        .animation
+        .as_ref()
+        .expect("still animating");
+    let resize = animation.resize.as_ref().expect("resize preserved");
+    assert_eq!(resize.from, start.size);
+    assert_eq!(resize.to, second.size);
+    assert_eq!(resize.started, t0, "resize must not restart");
+    let movement = animation.movement.as_ref().expect("movement retargeted");
+    assert_eq!(movement.from, before.loc);
+    assert_eq!(movement.to, second.loc);
+    assert_eq!(movement.started, t1);
+
+    let later = t1 + Duration::from_millis(100);
+    let rect = state.core.layout.windows[&id].rect_at(later);
+    assert_eq!(rect.loc, second.loc);
+    assert_eq!(rect.size, first.size);
+}
+
+#[test]
+fn layout_change_queues_only_the_affected_output() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 2);
+    let first = state.core.space.outputs().next().unwrap().clone();
+    let second = second_output(&mut state);
+    state.core.layout.animations.enable = false;
+    let moved = state.core.layout.windows[&ids[1]].window.clone();
+    LayoutManager::assign_output(&mut state, &moved, second.clone());
+    LayoutManager::relayout(&mut state);
+
+    fn idle(state: &mut State, output: &smithay::output::Output) {
+        state.core.output_state(output).redraw_state = Default::default();
+    }
+    fn queued(state: &mut State, output: &smithay::output::Output) -> bool {
+        return state.core.output_state(output).redraw_state.is_queued();
+    }
+
+    idle(&mut state, &first);
+    idle(&mut state, &second);
+
+    let target = state.core.layout.windows[&ids[0]].target_rect;
+    let moved_target = Rectangle::new(target.loc + Point::from((10, 0)), target.size);
+    apply_targets(
+        &mut state,
+        HashMap::from([(ids[0], moved_target)]),
+        Some(Instant::now()),
+    );
+    assert!(queued(&mut state, &first));
+    assert!(
+        !queued(&mut state, &second),
+        "the output whose window did not change keeps its frame"
+    );
+}
+
+#[test]
+fn focus_change_queues_the_previous_and_new_outputs() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (_peers, ids) = map_windows(&mut display, &mut state, 2);
+    let first = state.core.space.outputs().next().unwrap().clone();
+    let second = second_output(&mut state);
+    let moved = state.core.layout.windows[&ids[1]].window.clone();
+    LayoutManager::assign_output(&mut state, &moved, second.clone());
+    LayoutManager::relayout(&mut state);
+
+    fn idle(state: &mut State, output: &smithay::output::Output) {
+        state.core.output_state(output).redraw_state = Default::default();
+    }
+    fn queued(state: &mut State, output: &smithay::output::Output) -> bool {
+        return state.core.output_state(output).redraw_state.is_queued();
+    }
+
+    // Focus the first window (on the first output).
+    let window = state.core.layout.windows[&ids[0]].window.clone();
+    crate::core::window::focus_window(&mut state, &window, None, SERIAL_COUNTER.next_serial());
+    assert!(queued(&mut state, &first));
+
+    // Moving focus to the second output repaints both: the old window's active
+    // state has to clear and the new window's has to appear.
+    idle(&mut state, &first);
+    idle(&mut state, &second);
+    crate::core::window::focus_window(&mut state, &moved, None, SERIAL_COUNTER.next_serial());
+    assert!(queued(&mut state, &first));
+    assert!(queued(&mut state, &second));
+
+    // Refocusing a window that is already focused only repaints its output.
+    idle(&mut state, &first);
+    idle(&mut state, &second);
+    crate::core::window::focus_window(&mut state, &moved, None, SERIAL_COUNTER.next_serial());
+    assert!(!queued(&mut state, &first));
+    assert!(queued(&mut state, &second));
 }

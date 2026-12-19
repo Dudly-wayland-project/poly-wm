@@ -30,11 +30,11 @@ fn enable(state: &mut State, mode: TitleBarMode) {
 }
 
 fn settle(state: &mut State) {
-    if let Some(pending) = state.core.layout.pending.take() {
+    for targets in state.core.layout.take_pending_targets() {
         for window in state.core.layout.windows.values_mut() {
             window.pending = None;
         }
-        apply_targets(state, pending.targets, Instant::now());
+        apply_targets(state, targets, Some(Instant::now()));
     }
     sync_space(state);
 }

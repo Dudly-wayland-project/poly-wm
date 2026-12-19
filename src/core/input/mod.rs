@@ -1144,7 +1144,6 @@ fn focus_under_location(state: &mut State, location: Point<f64, Logical>, serial
         if let Some(managed) = state.core.layout.by_window(&window) {
             trace!("click focused window {} at {location:?}", managed.id);
         }
-        state.core.queue_redraw_all();
         return;
     }
 

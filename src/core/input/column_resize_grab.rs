@@ -56,7 +56,11 @@ impl ColumnResizeGrab {
             return None;
         }
         let window = managed.id;
-        let rect = managed.rect_at(std::time::Instant::now());
+        let now = match &managed.output {
+            Some(output) => state.core.output_animation_time(output),
+            None => std::time::Instant::now(),
+        };
+        let rect = managed.rect_at(now);
         let direction =
             if start_data.location.x < f64::from(rect.loc.x) + f64::from(rect.size.w) / 2.0 {
                 -1.0
@@ -258,6 +262,6 @@ impl PointerGrab<State> for ColumnResizeGrab {
             LayoutManager::run_layout_action(data, "resize-column", &["0".into(), phase.into()]);
         }
         data.core.cursor_status = CursorImageStatus::default_named();
-        data.core.queue_redraw_all();
+        data.core.queue_redraw(&self.output);
     }
 }

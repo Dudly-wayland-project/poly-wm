@@ -190,7 +190,7 @@ impl ImageCopyCaptureHandler for State {
     ) -> Option<BufferConstraints> {
         let output = source_output(source)?;
         let integer = output.current_scale().integer_scale();
-        let size = crate::core::render::cursor_capture_size(&self.core, integer)?;
+        let size = crate::core::render::cursor_capture_size(&self.core, &output, integer)?;
         // `Argb8888` and not `Xrgb8888`: the sprite is composited by the
         // client, so everything around it has to stay transparent.
         return Some(BufferConstraints {
@@ -205,7 +205,7 @@ impl ImageCopyCaptureHandler for State {
         if let Some(output) = source_output(&session.source()) {
             let integer = output.current_scale().integer_scale();
             session.set_cursor_hotspot(crate::core::render::cursor_capture_hotspot(
-                &self.core, integer,
+                &self.core, &output, integer,
             ));
             announce_cursor_position(&session, &self.core, &output);
         }
@@ -566,8 +566,8 @@ pub(crate) fn refresh_cursor_sessions(core: &Core) {
         let integer = output.current_scale().integer_scale();
         updates.push(Some((
             cursor_position(core, &output),
-            crate::core::render::cursor_capture_hotspot(core, integer),
-            crate::core::render::cursor_capture_size(core, integer),
+            crate::core::render::cursor_capture_hotspot(core, &output, integer),
+            crate::core::render::cursor_capture_size(core, &output, integer),
         )));
     }
     for (session, update) in core.cursor_sessions.iter().zip(updates) {

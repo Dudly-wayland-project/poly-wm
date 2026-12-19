@@ -240,7 +240,6 @@ pub fn map_window(state: &mut State, root: &WlSurface) {
     } else {
         LayoutManager::relayout_dirty(state);
     }
-    state.core.queue_redraw_all();
 }
 
 /// Publish the window to taskbars (`ext-foreign-toplevel-list-v1`).
@@ -337,6 +336,11 @@ pub fn on_window_destroyed(state: &mut State, root: &WlSurface) {
     // for its position to tell us which window came before it.
     let preferred_focus = focus_fallback(state, root);
 
+    let removed_output = state
+        .core
+        .layout
+        .by_root(root)
+        .map(|managed| return managed.output.clone());
     // The layout must forget the window before `refresh` drops it from the
     // space, otherwise it would keep a dead element in its ordering.
     LayoutManager::remove_window(state, root);
@@ -354,7 +358,11 @@ pub fn on_window_destroyed(state: &mut State, root: &WlSurface) {
 
     LayoutManager::relayout_dirty(state);
     crate::core::focus::update_keyboard_focus(state);
-    state.core.queue_redraw_all();
+    match removed_output {
+        Some(Some(output)) => state.core.queue_redraw(&output),
+        Some(None) => state.core.queue_redraw_all(),
+        None => {}
+    }
 }
 
 /// Snapshot a mapped window when any of its surfaces is being destroyed.
@@ -410,10 +418,10 @@ pub(crate) fn take_closing_snapshot(
     if spec.duration.is_zero() {
         return None;
     }
-    let now = std::time::Instant::now();
+    let output = state.core.layout.by_root(root)?.output.clone()?;
+    let now = state.core.output_animation_time(&output);
     let (
         id,
-        output,
         workspace,
         tiled,
         fullscreen,
@@ -432,11 +440,9 @@ pub(crate) fn take_closing_snapshot(
         if managed.minimized || managed.layout_hidden {
             return None;
         }
-        let output = managed.output.clone()?;
         let (_, workspace) = state.core.layout.workspace_of(managed.id)?;
         (
             managed.id,
-            output,
             workspace,
             managed.is_tiled() && !managed.maximized,
             managed.fullscreen == Some(crate::core::layout::FullscreenMode::Fullscreen),
@@ -481,6 +487,7 @@ pub(crate) fn take_closing_snapshot(
                     &info,
                     output_geometry,
                     output_scale,
+                    now,
                 )
             })
             .flatten()
@@ -602,6 +609,11 @@ pub fn unmap_window(state: &mut State, root: &WlSurface, window: Window) {
     // Same as in `on_window_destroyed`: resolve the layout neighbour while the
     // window still has a position in the list.
     let preferred_focus = focus_fallback(state, root);
+    let removed_output = state
+        .core
+        .layout
+        .by_root(root)
+        .map(|managed| return managed.output.clone());
 
     LayoutManager::remove_window(state, root);
     if let Some(closing) = closing {
@@ -623,7 +635,11 @@ pub fn unmap_window(state: &mut State, root: &WlSurface, window: Window) {
 
     LayoutManager::relayout_dirty(state);
     crate::core::focus::update_keyboard_focus(state);
-    state.core.queue_redraw_all();
+    match removed_output {
+        Some(Some(output)) => state.core.queue_redraw(&output),
+        Some(None) => state.core.queue_redraw_all(),
+        None => {}
+    }
 }
 
 /// Make `window` the focused window and give the keyboard to `surface`.
@@ -633,6 +649,7 @@ pub fn focus_window(
     surface: Option<WlSurface>,
     serial: Serial,
 ) {
+    let previous_focus = state.core.last_window_focus.clone();
     for element in state.core.space.elements() {
         if element == window {
             continue;
@@ -668,4 +685,22 @@ pub fn focus_window(
     // Update both focus workspaces and every scripted layout that can observe
     // global ctx.focused, including the configure carrying Activated.
     LayoutManager::relayout_dirty(state);
+
+    // The active titlebar and frame follow focus, and the previously focused
+    // window can live on another output, so repaint both affected outputs.
+    let current_output = state
+        .core
+        .layout
+        .by_window(window)
+        .and_then(|managed| return managed.output.clone());
+    crate::core::layout::queue_output_redraw(state, current_output.as_ref());
+    if let Some(previous_output) = previous_focus
+        .as_ref()
+        .and_then(|root| return state.core.layout.by_root(root))
+        .and_then(|managed| return managed.output.clone())
+    {
+        if Some(&previous_output) != current_output.as_ref() {
+            state.core.queue_redraw(&previous_output);
+        }
+    }
 }

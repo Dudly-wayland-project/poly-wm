@@ -49,10 +49,7 @@ fn target(state: &State, id: u64) -> Rectangle<i32, Logical> {
     return state
         .core
         .layout
-        .pending
-        .as_ref()
-        .and_then(|pending| return pending.targets.get(&id))
-        .copied()
+        .pending_target(id)
         .unwrap_or(state.core.layout.windows[&id].target_rect);
 }
 
@@ -184,16 +181,7 @@ fn free_move_owns_geometry_during_script_reflows_and_preserves_pending_peers() {
             .serial,
         peer_serial
     );
-    assert!(
-        !state
-            .core
-            .layout
-            .pending
-            .as_ref()
-            .unwrap()
-            .targets
-            .contains_key(&ids[0])
-    );
+    assert!(state.core.layout.pending_target(ids[0]).is_none());
     assert!(state.core.layout.windows[&ids[0]].pending.is_none());
     LayoutManager::finish_floating_move(&mut state, &window);
     assert_eq!(target(&state, ids[0]), chosen);

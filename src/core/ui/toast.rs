@@ -217,12 +217,16 @@ impl Toasts {
     /// The list is top to bottom; the caller draws the background first and the
     /// text on top of it. `scale` is the output scale: the text is rasterized
     /// at that integer scale, so it never has to be upscaled by the renderer.
-    pub fn placements(&self, output_size: Size<i32, Logical>, scale: f64) -> Vec<ToastPlacement> {
+    pub fn placements(
+        &self,
+        output_size: Size<i32, Logical>,
+        scale: f64,
+        now: Instant,
+    ) -> Vec<ToastPlacement> {
         let Some(font) = self.font.as_ref() else {
             return Vec::new();
         };
         let raster_scale = (scale.round() as i32).max(1);
-        let now = Instant::now();
         let mut result = Vec::with_capacity(self.items.len());
         let mut y = MARGIN;
         for item in &self.items {
@@ -525,7 +529,7 @@ mod tests {
         let now = Instant::now();
         toasts.push("first", now);
         toasts.push("second", now);
-        let placements = toasts.placements(Size::from((800, 600)), 1.0);
+        let placements = toasts.placements(Size::from((800, 600)), 1.0, now);
         assert_eq!(placements.len(), 2);
         assert!(
             placements[0].rect.loc.y < placements[1].rect.loc.y,
@@ -535,5 +539,27 @@ mod tests {
             assert!(placement.rect.loc.x >= 0);
             assert!(placement.rect.loc.x + placement.rect.size.w <= 800);
         }
+    }
+
+    #[test]
+    fn toast_slide_follows_the_explicit_instant() {
+        let mut toasts = Toasts::new();
+        if toasts.font.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        toasts.push("sliding", now);
+        // Sampled at its own start instant, the toast has not reached its
+        // resting height yet; later it settles.
+        let start = toasts.placements(Size::from((800, 600)), 1.0, now);
+        let settled = toasts.placements(
+            Size::from((800, 600)),
+            1.0,
+            now + SLIDE + Duration::from_millis(1),
+        );
+        assert!(start[0].rect.loc.y < settled[0].rect.loc.y);
+        // An explicit older instant is not confused with wall-clock time.
+        let later = toasts.placements(Size::from((800, 600)), 1.0, now + Duration::from_secs(1));
+        assert_eq!(later[0].rect.loc.y, settled[0].rect.loc.y);
     }
 }

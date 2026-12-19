@@ -39,9 +39,8 @@ fn two_windows(display: &mut Display<State>, state: &mut State) -> ([UnixStream;
 fn unchanged_relayout_keeps_serials_and_waits_for_every_client() {
     let (_event_loop, mut display, mut state) = headless();
     let (mut peers, ids) = two_windows(&mut display, &mut state);
-    let pending = state.core.layout.pending.as_ref().unwrap();
-    let watcher = pending.watcher.clone();
-    let targets = pending.targets.clone();
+    let watcher = state.core.layout.pending_watcher_for(ids[0]).unwrap();
+    let targets = state.core.layout.pending_targets();
     let serials = ids.map(|id| {
         return state.core.layout.windows[&id]
             .pending
@@ -73,7 +72,7 @@ fn unchanged_relayout_keeps_serials_and_waits_for_every_client() {
     acknowledge(&mut display, &mut state, &mut peers[1], ids[1]);
     LayoutManager::tick(&mut state);
     assert!(watcher.is_completed());
-    assert!(state.core.layout.pending.is_none());
+    assert!(state.core.layout.pending.is_empty());
     for id in ids {
         assert_eq!(state.core.layout.windows[&id].target_rect, targets[&id]);
     }
@@ -95,7 +94,7 @@ fn acknowledged_peers_stay_blocked_when_only_positions_change() {
         .as_ref()
         .unwrap()
         .serial;
-    let mut targets = state.core.layout.pending.as_ref().unwrap().targets.clone();
+    let mut targets = state.core.layout.pending_targets();
     for rect in targets.values_mut() {
         rect.loc.x += 7;
     }
@@ -109,7 +108,7 @@ fn acknowledged_peers_stay_blocked_when_only_positions_change() {
             .serial,
         serial
     );
-    assert_eq!(state.core.layout.pending.as_ref().unwrap().targets, targets);
+    assert_eq!(state.core.layout.pending_targets(), targets);
     acknowledge(&mut display, &mut state, &mut peers[1], ids[1]);
     LayoutManager::tick(&mut state);
     assert_eq!(blocker.state(), BlockerState::Released);
@@ -128,14 +127,14 @@ fn a_new_configure_does_not_discard_an_unanswered_peer() {
         .unwrap()
         .transaction
         .blocker();
-    let watcher = state.core.layout.pending.as_ref().unwrap().watcher.clone();
+    let watcher = state.core.layout.pending_watcher_for(ids[0]).unwrap();
     acknowledge(&mut display, &mut state, &mut peers[0], ids[0]);
     let serial = state.core.layout.windows[&ids[1]]
         .pending
         .as_ref()
         .unwrap()
         .serial;
-    let mut targets = state.core.layout.pending.as_ref().unwrap().targets.clone();
+    let mut targets = state.core.layout.pending_targets();
     targets.get_mut(&ids[0]).unwrap().size.w += 13;
     apply_desired(&mut state, targets, Instant::now());
     assert!(!watcher.is_completed());
@@ -150,12 +149,12 @@ fn a_new_configure_does_not_discard_an_unanswered_peer() {
     );
     acknowledge(&mut display, &mut state, &mut peers[0], ids[0]);
     LayoutManager::tick(&mut state);
-    assert!(state.core.layout.pending.is_some());
+    assert!(!state.core.layout.pending.is_empty());
     assert_eq!(blocker.state(), BlockerState::Pending);
     acknowledge(&mut display, &mut state, &mut peers[1], ids[1]);
     LayoutManager::tick(&mut state);
     assert_eq!(blocker.state(), BlockerState::Released);
-    assert!(state.core.layout.pending.is_none());
+    assert!(state.core.layout.pending.is_empty());
 }
 
 #[test]
@@ -184,7 +183,7 @@ fn an_expired_transaction_releases_on_the_next_relayout() {
     transaction.inner.completed.store(true, Ordering::Relaxed);
     LayoutManager::relayout(&mut state);
     LayoutManager::tick(&mut state);
-    assert!(state.core.layout.pending.is_none());
+    assert!(state.core.layout.pending.is_empty());
     assert!(state.core.layout.released.is_empty());
     for id in ids {
         assert!(state.core.layout.windows[&id].pending.is_none());
@@ -208,7 +207,7 @@ fn minimizing_an_unanswered_peer_removes_it_from_the_transaction() {
     acknowledge(&mut display, &mut state, &mut peers[0], ids[0]);
     LayoutManager::tick(&mut state);
     assert_eq!(blocker.state(), BlockerState::Released);
-    assert!(state.core.layout.pending.is_none());
+    assert!(state.core.layout.pending.is_empty());
 }
 
 #[test]
@@ -228,14 +227,14 @@ fn starting_a_drag_releases_its_old_configure_participation() {
     LayoutManager::tick(&mut state);
     assert!(state.core.layout.windows[&ids[1]].pending.is_none());
     assert_eq!(blocker.state(), BlockerState::Released);
-    assert!(state.core.layout.pending.is_none());
+    assert!(state.core.layout.pending.is_empty());
 }
 
 #[test]
 fn scoped_reflow_preserves_unaffected_targets_after_the_old_cohort_expires() {
     let (_event_loop, mut display, mut state) = headless();
     let (_peers, ids) = two_windows(&mut display, &mut state);
-    let old_target = state.core.layout.pending.as_ref().unwrap().targets[&ids[1]];
+    let old_target = state.core.layout.pending_target(ids[1]).unwrap();
     let transaction = &state.core.layout.windows[&ids[1]]
         .pending
         .as_ref()
@@ -247,18 +246,133 @@ fn scoped_reflow_preserves_unaffected_targets_after_the_old_cohort_expires() {
         &mut state,
         desired,
         &HashSet::from([ids[0]]),
-        Instant::now(),
+        Some(Instant::now()),
     );
     let retained = state
         .core
         .layout
-        .pending
-        .as_ref()
-        .and_then(|pending| return pending.targets.get(&ids[1]))
-        .copied()
+        .pending_target(ids[1])
         .unwrap_or(state.core.layout.windows[&ids[1]].target_rect);
     assert_eq!(retained, old_target);
     assert_eq!(state.core.layout.released.len(), 1);
     notify_released_transactions(&mut state);
     assert!(state.core.layout.released.is_empty());
+}
+
+fn second_output(state: &mut State) -> smithay::output::Output {
+    use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+    let output = Output::new(
+        "second".to_owned(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Poly".to_owned(),
+            model: "Test".to_owned(),
+            serial_number: "Test".to_owned(),
+        },
+    );
+    output.change_current_state(
+        Some(Mode {
+            size: (1280, 720).into(),
+            refresh: 60_000,
+        }),
+        Some(smithay::utils::Transform::Normal),
+        None,
+        Some((1920, 0).into()),
+    );
+    state.core.space.map_output(&output, (1920, 0));
+    state.core.layout.ensure_output(&output);
+    return output;
+}
+
+#[test]
+fn per_output_transactions_do_not_block_each_other() {
+    let (_event_loop, mut display, mut state) = headless();
+    let (mut peers, ids) = two_windows(&mut display, &mut state);
+    let first = state.core.space.outputs().next().unwrap().clone();
+    let second = second_output(&mut state);
+    let window = state.core.layout.windows[&ids[1]].window.clone();
+    assert!(LayoutManager::assign_output(
+        &mut state,
+        &window,
+        second.clone()
+    ));
+    LayoutManager::relayout_dirty(&mut state);
+
+    // One pending cohort per output instead of a single global transaction.
+    assert!(
+        state
+            .core
+            .layout
+            .pending_watcher_for_output(&first)
+            .is_some()
+    );
+    assert!(
+        state
+            .core
+            .layout
+            .pending_watcher_for_output(&second)
+            .is_some()
+    );
+    let first_watcher = state
+        .core
+        .layout
+        .pending_watcher_for_output(&first)
+        .unwrap();
+    let second_watcher = state
+        .core
+        .layout
+        .pending_watcher_for_output(&second)
+        .unwrap();
+    assert!(
+        !first_watcher.is_completed(),
+        "the first output waits for its own client"
+    );
+    assert!(
+        !second_watcher.is_completed(),
+        "the second output waits for its own client"
+    );
+
+    // The client on the first output acknowledges: its reflow applies even
+    // though the second output's client has not answered yet.
+    let target = state.core.layout.pending_target(ids[0]).unwrap();
+    let second_serial = state.core.layout.windows[&ids[1]]
+        .pending
+        .as_ref()
+        .unwrap()
+        .serial;
+    acknowledge(&mut display, &mut state, &mut peers[0], ids[0]);
+    LayoutManager::tick(&mut state);
+    assert!(first_watcher.is_completed());
+    assert!(!second_watcher.is_completed());
+    assert_eq!(state.core.layout.windows[&ids[0]].target_rect, target);
+    assert_eq!(
+        state.core.layout.windows[&ids[1]]
+            .pending
+            .as_ref()
+            .unwrap()
+            .serial,
+        second_serial,
+        "the other output's transaction was not disturbed"
+    );
+    assert!(
+        state
+            .core
+            .layout
+            .pending_watcher_for_output(&first)
+            .is_none()
+    );
+    assert!(
+        state
+            .core
+            .layout
+            .pending_watcher_for_output(&second)
+            .is_some()
+    );
+
+    // The second output's client still holds its own cohort.
+    acknowledge(&mut display, &mut state, &mut peers[1], ids[1]);
+    LayoutManager::tick(&mut state);
+    assert!(second_watcher.is_completed());
+    assert!(state.core.layout.pending.is_empty());
 }

@@ -208,6 +208,15 @@ pub struct OutputState {
     pub redraw_state: RedrawState,
     /// When the frame currently being rendered will be presented.
     pub frame_clock: FrameClock,
+    /// The animation sampling instant frozen for this output's latest frame.
+    ///
+    /// The layout tick, Space sync, hit testing and scene build all read this
+    /// value instead of each calling `Instant::now()`, so one frame is
+    /// projected at one instant. See [`crate::core::Core::frame_time`].
+    pub frame_time: Option<Instant>,
+    /// Whether `frame_time` was pinned for the whole event-loop iteration by
+    /// [`crate::core::Core::pin_frame_times`].
+    pub frame_time_pinned: bool,
     /// Incremented for every frame whose callbacks were sent; used to throttle
     /// frame callbacks so a surface gets at most one per presented frame.
     pub frame_callback_sequence: u64,
@@ -280,6 +289,11 @@ impl State {
         // that took 100 ms to even reach it.
         let started = std::time::Instant::now();
 
+        // Freeze one animation sampling instant per output for the whole
+        // iteration: the layout tick, the Space sync and the scene build all
+        // sample the same `Instant`, so a single frame cannot mix times from a
+        // slide and a window animation.
+        self.core.pin_frame_times();
         self.core.space.refresh();
         crate::core::layout::LayoutManager::tick(self);
         self.core.popups.cleanup();
@@ -288,6 +302,11 @@ impl State {
         let before_render = std::time::Instant::now();
         self.redraw_queued_outputs();
         let render = before_render.elapsed();
+
+        // The pinned values stay on each output as the latest sample so
+        // hit-testing and callbacks after the iteration agree with the frame
+        // just drawn, but the next iteration computes fresh VBlank times.
+        self.core.clear_frame_times();
 
         // A shader reading `u_time` (or the cursor) depends on wall-clock time,
         // so a frame is due again as soon as the last one finished.

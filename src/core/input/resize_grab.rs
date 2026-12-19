@@ -143,7 +143,10 @@ impl ResizeGrab {
         let (original_rect, tiled, fullscreen) = {
             let managed = state.core.layout.by_window(window)?;
             (
-                managed.rect_at(std::time::Instant::now()),
+                managed.rect_at(match &managed.output {
+                    Some(output) => state.core.output_animation_time(output),
+                    None => std::time::Instant::now(),
+                }),
                 managed.is_tiled(),
                 managed.fullscreen.is_some() || managed.maximized,
             )
@@ -254,7 +257,7 @@ impl ResizeGrab {
         // The window's committed geometry may still be the old one, but the
         // client is on its way; repaint so the pending size shows up as soon as
         // it commits (`on_window_commit` queues a redraw too).
-        state.core.queue_redraw_all();
+        crate::core::layout::queue_managed_redraw(state, &self.window);
     }
 
     /// Put the window back to its original rectangle (Escape).
@@ -395,7 +398,7 @@ impl PointerGrab<State> for ResizeGrab {
             LayoutManager::end_resize(data, &self.window);
         }
         data.core.cursor_status = CursorImageStatus::default_named();
-        data.core.queue_redraw_all();
+        crate::core::layout::queue_managed_redraw(data, &self.window);
     }
 }
 

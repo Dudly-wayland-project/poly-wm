@@ -123,9 +123,10 @@ where
     );
     let errors = core.shaders.take_errors();
     if !errors.is_empty() {
-        let now = Instant::now();
+        // Toast lifetime is a wall-clock deadline, not an animation sample.
+        let wall_now = Instant::now();
         for error in errors {
-            core.toasts.push(&error, now);
+            core.toasts.push(&error, wall_now);
         }
     }
     // A shader reading `u_time` changes on every frame, so the damage
@@ -147,7 +148,7 @@ where
     // everything, so it is pushed first and the space (windows) below it;
     // drawing them the other way around would hide the cursor behind windows.
     if include_cursor {
-        push_cursor(&mut elements, core, renderer, output);
+        push_cursor(&mut elements, core, renderer, output, now);
     }
 
     // While locked, nothing but the lock surface is visible. The lock client
@@ -201,7 +202,9 @@ where
         return elements;
     };
     let scale = output.current_scale().fractional_scale();
-    let time = core.start_time.elapsed().as_secs_f32();
+    // Shader `u_time` is driven by the frozen frame clock, not wall clock, so
+    // it advances exactly one frame step per presented frame.
+    let time = core.animation_seconds_at(now);
     // Cheap-form decisions (blur passes, shadow softness) belong to this
     // output: an animation on another monitor must not degrade it.
     let output_motion = core.layout.output_animating_now(output);
@@ -278,7 +281,7 @@ where
         xray.as_ref(),
         output_motion,
     );
-    push_toasts(&mut elements, core, renderer, output, scale);
+    push_toasts(&mut elements, core, renderer, output, scale, now);
     // From here the draws can take `&mut Core`: the group by the same rules as
     // before, but the specs no longer borrow the layout.
     let mut fullscreen: Vec<RenderWindow> = Vec::new();
@@ -1582,6 +1585,7 @@ fn push_toasts<R>(
     renderer: &mut R,
     output: &Output,
     scale: f64,
+    now: Instant,
 ) where
     R: PolyRenderer,
     R::TextureId: Clone + Send + 'static,
@@ -1592,7 +1596,7 @@ fn push_toasts<R>(
     let Some(geometry) = core.space.output_geometry(output) else {
         return;
     };
-    for placement in core.toasts.placements(geometry.size, scale) {
+    for placement in core.toasts.placements(geometry.size, scale, now) {
         match MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             placement.rect.loc.to_f64(),
@@ -1624,6 +1628,7 @@ pub fn push_cursor<R>(
     core: &mut Core,
     renderer: &mut R,
     output: &Output,
+    now: Instant,
 ) where
     R: PolyRenderer,
     R::TextureId: Clone + Send + 'static,
@@ -1649,7 +1654,7 @@ pub fn push_cursor<R>(
     let image = core.cursor.get_image(
         icon,
         scale.integer_scale() as u32,
-        core.start_time.elapsed(),
+        core.animation_duration_at(now),
     );
     // A themed shape has its own hotspot (the I-beam's is in the middle); it
     // is in buffer pixels of an image drawn at the output's integer scale.
@@ -1869,8 +1874,9 @@ pub fn snapshot_window(
     window: &SnapshotWindow,
     output_geometry: Rectangle<i32, Logical>,
     output_scale: f64,
+    now: Instant,
 ) -> Option<WindowSnapshot> {
-    let time = core.start_time.elapsed().as_secs_f32();
+    let time = core.animation_seconds_at(now);
     // Window rectangles are workspace-local, but `push_window` expects
     // compositor coordinates so that it can subtract `output_geometry.loc` and
     // produce output-local elements. Shift the snapshot rectangle to the
@@ -2200,16 +2206,9 @@ fn capture_elements(
             return (background, cached.clone());
         }
     }
+    let now = core.frame_time(output);
     let elements: Rc<[OutputElements<smithay::backend::renderer::gles::GlesRenderer>]> =
-        output_elements(
-            core,
-            renderer,
-            output,
-            draw_cursor,
-            Instant::now(),
-            background,
-        )
-        .into();
+        output_elements(core, renderer, output, draw_cursor, now, background).into();
     core.capture_elements.insert(key.clone(), elements.clone());
     core.capture_elements_background.insert(key, background);
     return (background, elements);
@@ -2279,16 +2278,17 @@ pub fn capture_cursor(
 ) -> anyhow::Result<()> {
     let scale = output.current_scale();
     let integer = scale.integer_scale();
-    let Some(size) = cursor_capture_size(core, integer) else {
+    let Some(size) = cursor_capture_size(core, output, integer) else {
         return Err(anyhow::anyhow!("there is no cursor to capture"));
     };
 
     // The cursor element is shared with the on-screen rendering, so it is set
     // up exactly like `push_cursor` does before the elements are built.
+    let now = core.frame_time(output);
     if let CursorImageStatus::Named(icon) = core.cursor_status {
-        let image = core
-            .cursor
-            .get_image(icon, integer.max(1) as u32, core.start_time.elapsed());
+        let image =
+            core.cursor
+                .get_image(icon, integer.max(1) as u32, core.animation_duration_at(now));
         core.cursor_element
             .set_buffer(buffer_from_image(&image, integer.max(1)));
     }
@@ -2314,13 +2314,16 @@ pub fn capture_cursor(
 /// the client changes its cursor surface or the theme animates into a frame of
 /// another size — which is why the constraints are re-sent from
 /// `refresh_cursor_sessions`.
-pub fn cursor_capture_size(core: &Core, integer: i32) -> Option<Size<i32, Physical>> {
+pub fn cursor_capture_size(
+    core: &Core,
+    output: &Output,
+    integer: i32,
+) -> Option<Size<i32, Physical>> {
+    let time = core.animation_duration_at(core.output_animation_time(output));
     return match &core.cursor_status {
         CursorImageStatus::Hidden => None,
         CursorImageStatus::Named(icon) => {
-            let image =
-                core.cursor
-                    .get_image(*icon, integer.max(1) as u32, core.start_time.elapsed());
+            let image = core.cursor.get_image(*icon, integer.max(1) as u32, time);
             let size = Size::<i32, Physical>::from((image.width as i32, image.height as i32));
             (size.w > 0 && size.h > 0).then_some(size)
         }
@@ -2340,12 +2343,11 @@ pub fn cursor_capture_size(core: &Core, integer: i32) -> Option<Size<i32, Physic
 /// The protocol reports it relative to the captured cursor buffer, while a
 /// client-provided cursor keeps its hotspot in surface-logical coordinates, so
 /// the scale has to be applied here.
-pub fn cursor_capture_hotspot(core: &Core, integer: i32) -> Point<i32, Buffer> {
+pub fn cursor_capture_hotspot(core: &Core, output: &Output, integer: i32) -> Point<i32, Buffer> {
+    let time = core.animation_duration_at(core.output_animation_time(output));
     return match &core.cursor_status {
         CursorImageStatus::Named(icon) => {
-            let image =
-                core.cursor
-                    .get_image(*icon, integer.max(1) as u32, core.start_time.elapsed());
+            let image = core.cursor.get_image(*icon, integer.max(1) as u32, time);
             Point::from((image.xhot as i32, image.yhot as i32))
         }
         CursorImageStatus::Hidden => Point::from((0, 0)),

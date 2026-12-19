@@ -232,7 +232,6 @@ impl XdgActivationHandler for State {
         // Going through the layout restores the window if it is minimized and
         // brings its workspace on screen.
         crate::core::layout::LayoutManager::focus_window_id(self, id);
-        self.core.queue_redraw_all();
     }
 }
 

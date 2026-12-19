@@ -57,16 +57,15 @@ impl XdgShellHandler for State {
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
-        crate::core::window::update_foreign_toplevel(self, surface.wl_surface());
         // The title is part of the native frame raster key. Qt may publish it
         // after the first configure, so a title change must repaint even when
-        // the surface buffer itself did not change.
-        self.core.queue_redraw_all();
+        // the surface buffer itself did not change; refresh_window_visuals
+        // queues the managed window's output (or all outputs when unmanaged).
+        crate::core::window::update_foreign_toplevel(self, surface.wl_surface());
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
         crate::core::window::update_foreign_toplevel(self, surface.wl_surface());
-        self.core.queue_redraw_all();
     }
 
     fn reposition_request(

@@ -844,9 +844,12 @@ impl Core {
         let Some(area) = self.space.output_geometry(&output) else {
             return false;
         };
-        return self
-            .layout
-            .fullscreen_at(&output, area, location, Instant::now());
+        return self.layout.fullscreen_at(
+            &output,
+            area,
+            location,
+            self.output_animation_time(&output),
+        );
     }
 
     /// The output whose geometry contains a compositor-space point.
@@ -938,17 +941,98 @@ impl Core {
         return self.start_time + time.saturating_sub(self.monotonic_start);
     }
 
+    /// Seconds since compositor start for an animation sampling instant.
+    ///
+    /// Shader `u_time` and cursor-theme animation use the frozen frame time of
+    /// the output being drawn instead of sampling wall clock inside the scene
+    /// build, so every element of one frame sees the same time.
+    pub fn animation_seconds_at(&self, time: Instant) -> f32 {
+        return time
+            .saturating_duration_since(self.start_time)
+            .as_secs_f32();
+    }
+
+    /// Duration since compositor start for an animation sampling instant.
+    pub fn animation_duration_at(&self, time: Instant) -> Duration {
+        return time.saturating_duration_since(self.start_time);
+    }
+
+    /// Freeze the animation clock of every output for one event-loop turn.
+    ///
+    /// Called once before the layout tick and the render that follows it. Every
+    /// output gets its own next-presentation time; the tick, Space sync, hit
+    /// testing and scene build all sample that value instead of each taking a
+    /// fresh `Instant::now()`. Multi-output setups therefore keep each monitor
+    /// on its own VBlank grid.
+    pub fn pin_frame_times(&mut self) {
+        let now = Instant::now();
+        let outputs = self.space.outputs().cloned().collect::<Vec<_>>();
+        for output in &outputs {
+            let interval = crate::core::redraw::frame_interval(output);
+            let state = self.output_state(output);
+            state.frame_clock.set_refresh_interval(Some(interval));
+            let time = state.frame_clock.next_presentation_time(now);
+            state.frame_time = Some(time);
+            state.frame_time_pinned = true;
+        }
+    }
+
+    /// Release the per-iteration frame times pinned by [`Core::pin_frame_times`].
+    ///
+    /// The values stay stored as the latest sample (so renderer callbacks and
+    /// hit testing between iterations agree with Space), but the next frame
+    /// computes a fresh grid point.
+    pub fn clear_frame_times(&mut self) {
+        for state in self.output_state.values_mut() {
+            state.frame_time_pinned = false;
+        }
+    }
+
+    /// The animation sampling time for `output`'s frame.
+    ///
+    /// While [`Core::pin_frame_times`] holds, this is the frozen time shared by
+    /// the layout tick, Space sync and renderer. Between iterations it is the
+    /// next presentation on the output's VBlank grid, computed from its
+    /// [`FrameClock`]. The value is stored on the output so read-only hit
+    /// testing can sample the same instant Space was synced at.
+    pub fn frame_time(&mut self, output: &Output) -> Instant {
+        let interval = crate::core::redraw::frame_interval(output);
+        let state = self.output_state(output);
+        state.frame_clock.set_refresh_interval(Some(interval));
+        if state.frame_time_pinned {
+            if let Some(time) = state.frame_time {
+                return time;
+            }
+        }
+        let now = Instant::now();
+        let time = state.frame_clock.next_presentation_time(now);
+        state.frame_time = Some(time);
+        return time;
+    }
+
+    /// The latest frozen animation sampling time of `output`, read-only.
+    ///
+    /// Used where callers only have `&Core` (pointer hit testing, window
+    /// rectangles for grabs): it matches the instant Space was last synced at
+    /// instead of sampling a newer `Instant::now()`.
+    pub fn output_animation_time(&self, output: &Output) -> Instant {
+        return self
+            .output_state
+            .get(output)
+            .and_then(|state| return state.frame_time)
+            .unwrap_or_else(Instant::now);
+    }
+
     /// Freeze the animation clock for the frame `output` is about to draw.
     ///
-    /// The returned time is the VBlank the frame is expected to land on. Every
-    /// animation sampled during this render uses it, so consecutive frames step
-    /// by exactly one refresh interval even when the event loop is late.
+    /// While [`Core::pin_frame_times`] holds (the usual per-iteration path) this
+    /// returns the time already pinned for the whole event-loop turn; rendering
+    /// outside the refresh pass computes the next presentation on the output's
+    /// VBlank grid. Every animation sampled during this render uses it, so
+    /// consecutive frames step by exactly one refresh interval even when the
+    /// event loop is late.
     pub fn begin_frame(&mut self, output: &Output) -> Instant {
-        let interval = crate::core::redraw::frame_interval(output);
-        let now = Instant::now();
-        let clock = &mut self.output_state(output).frame_clock;
-        clock.set_refresh_interval(Some(interval));
-        return clock.next_presentation_time(now);
+        return self.frame_time(output);
     }
 
     /// Record the presentation of a frame on `output`.

@@ -18,10 +18,7 @@ fn target(state: &State, id: u64) -> Rectangle<i32, Logical> {
     return state
         .core
         .layout
-        .pending
-        .as_ref()
-        .and_then(|pending| return pending.targets.get(&id))
-        .copied()
+        .pending_target(id)
         .unwrap_or(state.core.layout.windows[&id].target_rect);
 }
 

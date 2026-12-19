@@ -33,7 +33,7 @@ pub enum Target {
 
 /// Walk Space's actual stack; a top frame blocks all lower clients and frames.
 pub fn window_at(core: &Core, location: Point<f64, Logical>) -> Option<WindowHit> {
-    let now = Instant::now();
+    let wall_now = Instant::now();
     for window in core.space.elements().rev() {
         // Empty desktop is the common case, and a surface tree traversal per
         // window is the expensive part of a pointer event. The layout records
@@ -56,6 +56,10 @@ pub fn window_at(core: &Core, location: Point<f64, Logical>) -> Option<WindowHit
             });
         }
         if let Some(managed) = core.layout.by_window(window) {
+            let now = match &managed.output {
+                Some(output) => core.output_animation_time(output),
+                None => wall_now,
+            };
             // The renderer clips frames and client content to workspace cards.
             // A floating frame outside its card cannot steal a neighbour's input.
             if let Some(output) = &managed.output {
@@ -234,7 +238,7 @@ pub fn button(state: &mut State, code: u32, pressed: bool, serial: Serial) -> bo
                 }
             }
         }
-        state.core.queue_redraw_all();
+        crate::core::layout::queue_window_redraw(state, id);
         return true;
     }
     if pointer.is_grabbed() {
@@ -285,6 +289,6 @@ pub fn button(state: &mut State, code: u32, pressed: bool, serial: Serial) -> bo
         }
         state.core.suppressed_buttons.insert(code);
     }
-    state.core.queue_redraw_all();
+    crate::core::layout::queue_window_redraw(state, id);
     return true;
 }

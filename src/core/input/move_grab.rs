@@ -93,7 +93,10 @@ impl MoveGrab {
                 return None;
             }
             (
-                managed.rect_at(std::time::Instant::now()),
+                managed.rect_at(match &managed.output {
+                    Some(output) => state.core.output_animation_time(output),
+                    None => std::time::Instant::now(),
+                }),
                 managed.is_tiled(),
                 managed.output.clone(),
             )
@@ -140,6 +143,11 @@ impl MoveGrab {
             self.mode = MoveMode::Ignore;
             return;
         }
+        let previous_output = state
+            .core
+            .layout
+            .by_window(&self.window)
+            .and_then(|managed| return managed.output.clone());
         if !self.started {
             let threshold = state.core.config.window_drag.threshold;
             if self.delta.x.abs() < threshold && self.delta.y.abs() < threshold {
@@ -219,7 +227,19 @@ impl MoveGrab {
         if reassigned {
             LayoutManager::relayout_dirty(state);
         }
-        state.core.queue_redraw_all();
+        // Repaint the output the window moved onto and, after a cross-output
+        // drag, the one it left; other outputs keep their frame.
+        let current_output = state
+            .core
+            .layout
+            .by_window(&self.window)
+            .and_then(|managed| return managed.output.clone());
+        crate::core::layout::queue_output_redraw(state, current_output.as_ref());
+        if let Some(previous) = previous_output.as_ref() {
+            if Some(previous) != current_output.as_ref() {
+                state.core.queue_redraw(previous);
+            }
+        }
     }
 
     /// Put the window back where the drag started (Escape).
@@ -234,6 +254,11 @@ impl MoveGrab {
         {
             return;
         }
+        let previous_output = state
+            .core
+            .layout
+            .by_window(&self.window)
+            .and_then(|managed| return managed.output.clone());
         match &self.mode {
             MoveMode::Floating { output } => {
                 LayoutManager::move_floating(
@@ -252,7 +277,17 @@ impl MoveGrab {
             }
             MoveMode::Ignore => {}
         }
-        state.core.queue_redraw_all();
+        crate::core::layout::queue_managed_redraw(state, &self.window);
+        if let Some(previous) = previous_output.as_ref() {
+            let current = state
+                .core
+                .layout
+                .by_window(&self.window)
+                .and_then(|managed| return managed.output.clone());
+            if Some(previous) != current.as_ref() {
+                state.core.queue_redraw(previous);
+            }
+        }
     }
 }
 
@@ -392,7 +427,10 @@ impl PointerGrab<State> for MoveGrab {
         }
         LayoutManager::finish_floating_move(data, &self.window);
         data.core.cursor_status = CursorImageStatus::default_named();
-        data.core.queue_redraw_all();
+        crate::core::layout::queue_managed_redraw(data, &self.window);
+        // Restoring the cursor shape repaints where the pointer is now.
+        let pointer_output = data.core.output_at(self.pointer);
+        super::queue_redraw_at(data, pointer_output);
     }
 }
 
